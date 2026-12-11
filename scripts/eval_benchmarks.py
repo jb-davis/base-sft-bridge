@@ -1,0 +1,642 @@
+"""Unified evaluation harness for MATH-500, AMC23, MinervaMath, and MMLU-Pro."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import re
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import torch
+from datasets import load_dataset
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.data import load_math_exemplars
+from src.eval_utils import (
+    format_mmlu_pro_question,
+    grade_math_response,
+    grade_mmlu_pro_response,
+)
+from src.formatting import (
+    EXEMPLAR_SEPARATOR,
+    format_few_shot_prompt,
+    format_zero_shot_prompt,
+)
+
+SUPPORTED_BENCHMARKS = ("math500", "amc23", "minervamath", "mmlu_pro")
+DTYPE_MAP = {
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+    "float32": torch.float32,
+}
+
+
+def resolve_dtype(dtype_name: str, device: torch.device) -> torch.dtype:
+    if dtype_name not in DTYPE_MAP:
+        raise ValueError(f"Unsupported dtype {dtype_name!r}; choose from {sorted(DTYPE_MAP)}.")
+    dtype = DTYPE_MAP[dtype_name]
+    if device.type == "cpu" and dtype == torch.float16:
+        return torch.float32
+    return dtype
+
+
+def _load_split_dynamic(dataset_id: str, preferred_split: str = "test") -> Any:
+    try:
+        return load_dataset(dataset_id, split=preferred_split)
+    except ValueError:
+        ds_dict = load_dataset(dataset_id)
+        first_split = next(iter(ds_dict.keys()))
+        return ds_dict[first_split]
+
+
+def _pick_column(columns: Sequence[str], candidates: Sequence[str]) -> str:
+    col_set = set(columns)
+    for name in candidates:
+        if name in col_set:
+            return name
+    raise KeyError(f"None of {candidates} found in dataset columns {sorted(col_set)}.")
+
+
+def select_stratified_mmlu_pro(
+    dataset: Any,
+    limit: int = 500,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Select a deterministic category-stratified subset of ``TIGER-Lab/MMLU-Pro``."""
+    n_total = len(dataset)
+    if limit <= 0 or limit >= n_total:
+        return [dict(dataset[i]) for i in range(n_total)]
+
+    by_category: dict[str, list[int]] = defaultdict(list)
+    categories = dataset["category"]
+    for idx, cat in enumerate(categories):
+        by_category[str(cat)].append(idx)
+
+    rng = random.Random(seed)
+    sorted_cats = sorted(by_category.keys())
+    for cat in sorted_cats:
+        rng.shuffle(by_category[cat])
+
+    # Largest-remainder proportional allocation so total == limit exactly.
+    exact_quotas = {cat: (len(by_category[cat]) * limit) / float(n_total) for cat in sorted_cats}
+    counts = {cat: min(len(by_category[cat]), int(exact_quotas[cat])) for cat in sorted_cats}
+    remainder = limit - sum(counts.values())
+
+    ranked_remainders = sorted(
+        sorted_cats,
+        key=lambda c: (exact_quotas[c] - counts[c], c),
+        reverse=True,
+    )
+    for cat in ranked_remainders:
+        if remainder <= 0:
+            break
+        if counts[cat] < len(by_category[cat]):
+            counts[cat] += 1
+            remainder -= 1
+
+    selected_indices: list[int] = []
+    for cat in sorted_cats:
+        selected_indices.extend(by_category[cat][: counts[cat]])
+    selected_indices.sort()
+    return [dict(dataset[i]) for i in selected_indices]
+
+
+def load_mmlu_pro_exemplars(n_exemplars: int = 4) -> list[dict[str, str]]:
+    """Load deterministic distinct-category CoT exemplars from ``TIGER-Lab/MMLU-Pro`` validation."""
+    if n_exemplars <= 0:
+        return []
+    val = _load_split_dynamic("TIGER-Lab/MMLU-Pro", preferred_split="validation")
+    chosen: list[dict[str, str]] = []
+    seen_cats: set[str] = set()
+
+    def _make_exemplar(row: Mapping[str, Any]) -> dict[str, str] | None:
+        cot = str(row.get("cot_content", "")).strip()
+        if cot.startswith("A:"):
+            cot = cot[2:].strip()
+        ans = str(row.get("answer", "")).strip().upper()
+        options = row.get("options") or []
+        question = str(row.get("question", "")).strip()
+        if not question or not cot or not ans or not options:
+            return None
+        return {
+            "question": format_mmlu_pro_question(question, options),
+            "reasoning": cot,
+            "answer": ans,
+        }
+
+    # First pass: prefer distinct categories with concise CoT
+    for row in val:
+        cat = str(row.get("category", ""))
+        if cat in seen_cats:
+            continue
+        ex = _make_exemplar(row)
+        if ex is not None and len(ex["reasoning"]) <= 1200:
+            chosen.append(ex)
+            seen_cats.add(cat)
+            if len(chosen) >= n_exemplars:
+                return chosen
+
+    # Fallback pass if more exemplars needed
+    for row in val:
+        ex = _make_exemplar(row)
+        if ex is not None and ex not in chosen:
+            chosen.append(ex)
+            if len(chosen) >= n_exemplars:
+                return chosen
+
+    return chosen
+
+
+def load_benchmark_items(
+    benchmark: str,
+    *,
+    mmlu_limit: int = 500,
+    seed: int = 42,
+    max_items: int = -1,
+) -> list[dict[str, Any]]:
+    """Load standardized evaluation items for the requested benchmark."""
+    if benchmark == "math500":
+        ds = _load_split_dynamic("HuggingFaceH4/MATH-500", preferred_split="test")
+        q_col = _pick_column(ds.column_names, ("problem", "question"))
+        a_col = _pick_column(ds.column_names, ("answer",))
+        items = [
+            {
+                "id": str(row.get("unique_id", idx)),
+                "question": str(row[q_col]).strip(),
+                "gold": str(row[a_col]).strip(),
+                "subject": str(row.get("subject", "")),
+                "level": row.get("level"),
+            }
+            for idx, row in enumerate(ds)
+        ]
+    elif benchmark == "amc23":
+        ds = _load_split_dynamic("math-ai/amc23", preferred_split="test")
+        q_col = _pick_column(ds.column_names, ("problem", "question"))
+        a_col = _pick_column(ds.column_names, ("answer",))
+        items = [
+            {
+                "id": str(row.get("id", idx)),
+                "question": str(row[q_col]).strip(),
+                "gold": str(row[a_col]).strip(),
+            }
+            for idx, row in enumerate(ds)
+        ]
+    elif benchmark == "minervamath":
+        ds = _load_split_dynamic("math-ai/minervamath", preferred_split="test")
+        q_col = _pick_column(ds.column_names, ("problem", "question"))
+        a_col = _pick_column(ds.column_names, ("answer",))
+        items = [
+            {
+                "id": str(row.get("id", idx)),
+                "question": str(row[q_col]).strip(),
+                "gold": str(row[a_col]).strip(),
+            }
+            for idx, row in enumerate(ds)
+        ]
+    elif benchmark == "mmlu_pro":
+        ds = _load_split_dynamic("TIGER-Lab/MMLU-Pro", preferred_split="test")
+        rows = select_stratified_mmlu_pro(ds, limit=mmlu_limit, seed=seed)
+        items = [
+            {
+                "id": str(row.get("question_id", idx)),
+                "question": format_mmlu_pro_question(str(row["question"]), row["options"]),
+                "gold": str(row["answer"]).strip().upper(),
+                "num_options": len(row["options"]),
+                "category": str(row.get("category", "")),
+            }
+            for idx, row in enumerate(rows)
+        ]
+    else:
+        raise ValueError(
+            f"Unsupported benchmark {benchmark!r}; expected one of {SUPPORTED_BENCHMARKS}."
+        )
+
+    if max_items > 0:
+        items = items[:max_items]
+    return items
+
+
+def _clean_generated_text(text: str) -> str:
+    """Trim trailing few-shot delimiter artifacts if generation stopped at separator."""
+    sep_idx = text.find(EXEMPLAR_SEPARATOR)
+    if sep_idx != -1:
+        text = text[:sep_idx]
+    close_tag = "</answer>"
+    close_idx = text.find(close_tag)
+    if close_idx != -1:
+        text = text[: close_idx + len(close_tag)]
+    return text.strip()
+
+
+@torch.inference_mode()
+def generate_responses_batched(
+    model: Any,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    *,
+    n_samples: int = 1,
+    temperature: float = 0.6,
+    top_p: float = 0.95,
+    max_new_tokens: int = 1024,
+    batch_size: int = 16,
+    device: torch.device | str = "cpu",
+) -> list[list[tuple[str, int]]]:
+    """Generate ``n_samples`` completions per prompt using left-padded batching."""
+    device = torch.device(device)
+    model.eval()
+    orig_padding_side = tokenizer.padding_side
+    tokenizer.padding_side = "left"
+
+    do_sample = n_samples > 1
+    results: list[list[tuple[str, int]]] = [[] for _ in prompts]
+
+    # Expand (prompt_idx, sample_idx) jobs so even n_samples=16 runs efficiently in batches.
+    jobs: list[tuple[int, str]] = []
+    for idx, prompt in enumerate(prompts):
+        for _ in range(n_samples):
+            jobs.append((idx, prompt))
+
+    gen_kwargs: dict[str, Any] = {
+        "max_new_tokens": max_new_tokens,
+        "do_sample": do_sample,
+        "pad_token_id": int(tokenizer.pad_token_id),
+        "eos_token_id": int(tokenizer.eos_token_id),
+        "stop_strings": ["</answer>", EXEMPLAR_SEPARATOR],
+        "tokenizer": tokenizer,
+    }
+    if do_sample:
+        gen_kwargs["temperature"] = temperature
+        gen_kwargs["top_p"] = top_p
+
+    try:
+        for start in range(0, len(jobs), batch_size):
+            batch_jobs = jobs[start : start + batch_size]
+            batch_prompts = [p for _, p in batch_jobs]
+
+            enc = tokenizer(
+                batch_prompts,
+                return_tensors="pt",
+                padding=True,
+                add_special_tokens=True,
+            )
+            enc = {k: v.to(device) for k, v in enc.items()}
+            prompt_padded_len = enc["input_ids"].shape[1]
+
+            try:
+                out_ids = model.generate(**enc, **gen_kwargs)
+            except TypeError:
+                # Fallback for models/tokenizers that do not support stop_strings kwarg
+                fallback_kwargs = {
+                    k: v for k, v in gen_kwargs.items() if k not in {"stop_strings", "tokenizer"}
+                }
+                out_ids = model.generate(**enc, **fallback_kwargs)
+
+            for row_i, (prompt_idx, _) in enumerate(batch_jobs):
+                gen_ids = out_ids[row_i, prompt_padded_len:].tolist()
+                # Count non-pad generated tokens up to EOS
+                valid_ids: list[int] = []
+                for tid in gen_ids:
+                    if tid == tokenizer.eos_token_id:
+                        break
+                    if tid == tokenizer.pad_token_id:
+                        break
+                    valid_ids.append(tid)
+                text = tokenizer.decode(valid_ids, skip_special_tokens=True)
+                results[prompt_idx].append((_clean_generated_text(text), len(valid_ids)))
+    finally:
+        tokenizer.padding_side = orig_padding_side
+
+    return results
+
+
+def evaluate_benchmark(
+    model: Any,
+    tokenizer: Any,
+    benchmark: str,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    few_shot: bool = False,
+    math_exemplars: Sequence[Mapping[str, str]] = (),
+    mmlu_exemplars: Sequence[Mapping[str, str]] = (),
+    n_samples: int = 1,
+    temperature: float = 0.6,
+    top_p: float = 0.95,
+    max_new_tokens: int = 1024,
+    batch_size: int = 16,
+    device: torch.device | str = "cpu",
+    predictions_path: Path | None = None,
+) -> dict[str, Any]:
+    """Run generation + grading on a single benchmark and optionally save per-item JSONL."""
+    t0 = time.time()
+    prompts: list[str] = []
+    for item in items:
+        if few_shot:
+            exemplars = mmlu_exemplars if benchmark == "mmlu_pro" else math_exemplars
+            prompts.append(format_few_shot_prompt(item["question"], exemplars))
+        else:
+            prompts.append(format_zero_shot_prompt(item["question"]))
+
+    generations = generate_responses_batched(
+        model=model,
+        tokenizer=tokenizer,
+        prompts=prompts,
+        n_samples=n_samples,
+        temperature=temperature,
+        top_p=top_p,
+        max_new_tokens=max_new_tokens,
+        batch_size=batch_size,
+        device=device,
+    )
+
+    per_item_records: list[dict[str, Any]] = []
+    strict_scores: list[float] = []
+    lenient_scores: list[float] = []
+    pass_strict_scores: list[float] = []
+    pass_lenient_scores: list[float] = []
+    xml_scores: list[float] = []
+    token_counts: list[int] = []
+
+    for item, samples in zip(items, generations):
+        graded_samples: list[dict[str, Any]] = []
+        for resp_text, n_tok in samples:
+            if benchmark == "mmlu_pro":
+                graded = grade_mmlu_pro_response(
+                    resp_text,
+                    item["gold"],
+                    num_options=int(item.get("num_options", 10)),
+                    num_gen_tokens=n_tok,
+                )
+            else:
+                graded = grade_math_response(
+                    resp_text,
+                    item["gold"],
+                    num_gen_tokens=n_tok,
+                )
+            graded["response"] = resp_text
+            graded_samples.append(graded)
+            token_counts.append(n_tok)
+
+        item_strict_avg = sum(float(g["strict_correct"]) for g in graded_samples) / len(graded_samples)
+        item_lenient_avg = sum(float(g["lenient_correct"]) for g in graded_samples) / len(graded_samples)
+        item_xml_avg = sum(float(g["xml_valid"]) for g in graded_samples) / len(graded_samples)
+
+        strict_scores.append(item_strict_avg)
+        lenient_scores.append(item_lenient_avg)
+        xml_scores.append(item_xml_avg)
+        pass_strict_scores.append(float(any(g["strict_correct"] for g in graded_samples)))
+        pass_lenient_scores.append(float(any(g["lenient_correct"] for g in graded_samples)))
+
+        per_item_records.append(
+            {
+                "id": item["id"],
+                "benchmark": benchmark,
+                "gold": item["gold"],
+                "n_samples": n_samples,
+                "strict_acc": item_strict_avg,
+                "lenient_acc": item_lenient_avg,
+                "xml_valid_rate": item_xml_avg,
+                "samples": graded_samples,
+            }
+        )
+
+    if predictions_path is not None:
+        predictions_path.parent.mkdir(parents=True, exist_ok=True)
+        with predictions_path.open("w", encoding="utf-8") as fh:
+            for rec in per_item_records:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    n = max(len(items), 1)
+    summary = {
+        "benchmark": benchmark,
+        "n_items": len(items),
+        "n_samples": n_samples,
+        "strict_acc": sum(strict_scores) / n,
+        "lenient_acc": sum(lenient_scores) / n,
+        "pass_at_k_strict": sum(pass_strict_scores) / n,
+        "pass_at_k_lenient": sum(pass_lenient_scores) / n,
+        "xml_valid_rate": sum(xml_scores) / n,
+        "mean_gen_tokens": sum(token_counts) / max(len(token_counts), 1),
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+    return summary
+
+
+def render_summary_markdown(output_dir: Path, benchmarks: Sequence[str] = SUPPORTED_BENCHMARKS) -> str:
+    """Aggregate all ``{output_dir}/*/summary.json`` files into a unified Markdown table."""
+    run_summaries: list[dict[str, Any]] = []
+    if output_dir.exists():
+        for path in sorted(output_dir.glob("*/summary.json")):
+            with path.open("r", encoding="utf-8") as fh:
+                run_summaries.append(json.load(fh))
+
+    preferred_order = {"base_0shot": 0, "base_4shot": 1, "sft": 2, "dft": 3, "dft_bridge": 4}
+    run_summaries.sort(
+        key=lambda r: (preferred_order.get(r.get("run_name", ""), 99), r.get("run_name", ""))
+    )
+
+    present_benchmarks = [
+        b
+        for b in benchmarks
+        if any(b in r.get("benchmarks", {}) for r in run_summaries)
+    ]
+    if not present_benchmarks:
+        present_benchmarks = list(benchmarks)
+
+    headers = ["Run", "Mode"]
+    for b in present_benchmarks:
+        headers.append(f"{b} (strict / lenient / xml)")
+    headers.append("Mean Gen Tokens")
+
+    lines = [
+        "# Benchmark Evaluation Summary",
+        "",
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+
+    for run in run_summaries:
+        run_name = run.get("run_name", "unknown")
+        shot_mode = "4-shot" if run.get("few_shot") else "0-shot"
+        b_map = run.get("benchmarks", {})
+        row_cells = [run_name, shot_mode]
+        tok_vals: list[float] = []
+        for b in present_benchmarks:
+            if b in b_map:
+                m = b_map[b]
+                k_tag = f" @{m['n_samples']}" if m.get("n_samples", 1) > 1 else ""
+                cell = (
+                    f"{100.0 * m['strict_acc']:.1f}% / "
+                    f"{100.0 * m['lenient_acc']:.1f}% / "
+                    f"{100.0 * m['xml_valid_rate']:.1f}%{k_tag}"
+                )
+                row_cells.append(cell)
+                tok_vals.append(float(m.get("mean_gen_tokens", 0.0)))
+            else:
+                row_cells.append("—")
+        mean_toks = sum(tok_vals) / len(tok_vals) if tok_vals else 0.0
+        row_cells.append(f"{mean_toks:.1f}")
+        lines.append("| " + " | ".join(row_cells) + " |")
+
+    markdown = "\n".join(lines) + "\n"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "summary.md").write_text(markdown, encoding="utf-8")
+    return markdown
+
+
+def _sanitize_run_name(model_path: str, few_shot: bool) -> str:
+    base = Path(model_path).name or model_path.replace("/", "_")
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("_")
+    return f"{clean}_4shot" if few_shot else clean
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Evaluate base/SFT/DFT/DFT-Bridge models on math & MMLU-Pro benchmarks."
+    )
+    parser.add_argument("--model_path", type=str, default=None)
+    parser.add_argument("--run_name", type=str, default=None)
+    parser.add_argument(
+        "--benchmarks",
+        type=str,
+        default="math500,amc23,minervamath,mmlu_pro",
+        help="Comma-separated list from: math500,amc23,minervamath,mmlu_pro",
+    )
+    parser.add_argument("--output_dir", type=str, default="outputs/eval")
+    parser.add_argument("--few_shot", action="store_true")
+    parser.add_argument("--n_samples", type=int, default=1)
+    parser.add_argument("--amc23_n_samples", type=int, default=16)
+    parser.add_argument("--temperature", type=float, default=0.6)
+    parser.add_argument("--top_p", type=float, default=0.95)
+    parser.add_argument("--max_new_tokens", type=int, default=1024)
+    parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--mmlu_limit", type=int, default=500)
+    parser.add_argument("--max_items", type=int, default=-1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cuda" if torch.cuda.is_available() else "cpu",
+    )
+    parser.add_argument(
+        "--dtype",
+        type=str,
+        default="bfloat16",
+        choices=sorted(DTYPE_MAP.keys()),
+    )
+    parser.add_argument("--summary_only", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
+    output_dir = Path(args.output_dir)
+    benchmarks = [b.strip() for b in args.benchmarks.split(",") if b.strip()]
+    for b in benchmarks:
+        if b not in SUPPORTED_BENCHMARKS:
+            raise ValueError(
+                f"Unknown benchmark {b!r}; expected subset of {SUPPORTED_BENCHMARKS}."
+            )
+
+    if args.summary_only:
+        md = render_summary_markdown(output_dir, benchmarks=benchmarks)
+        print(md, flush=True)
+        return
+
+    if not args.model_path:
+        raise ValueError("--model_path is required unless --summary_only is set.")
+
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
+    run_name = args.run_name or _sanitize_run_name(args.model_path, args.few_shot)
+    run_dir = output_dir / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    device = torch.device(args.device)
+    dtype = resolve_dtype(args.dtype, device)
+    print(
+        f"[eval:{run_name}] Loading {args.model_path} on {device} ({dtype}), "
+        f"few_shot={args.few_shot}",
+        flush=True,
+    )
+    tokenizer = AutoTokenizer.from_pretrained(args.model_path)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model = AutoModelForCausalLM.from_pretrained(args.model_path, torch_dtype=dtype)
+    model.to(device)
+    model.eval()
+
+    math_exemplars = load_math_exemplars(n_exemplars=4) if args.few_shot else []
+    mmlu_exemplars = (
+        load_mmlu_pro_exemplars(n_exemplars=4)
+        if args.few_shot and "mmlu_pro" in benchmarks
+        else []
+    )
+
+    benchmark_summaries: dict[str, Any] = {}
+    for bench in benchmarks:
+        items = load_benchmark_items(
+            bench,
+            mmlu_limit=args.mmlu_limit,
+            seed=args.seed,
+            max_items=args.max_items,
+        )
+        n_samp = args.amc23_n_samples if bench == "amc23" else args.n_samples
+        print(
+            f"[eval:{run_name}] Running {bench} ({len(items)} items, n_samples={n_samp})",
+            flush=True,
+        )
+        summary = evaluate_benchmark(
+            model=model,
+            tokenizer=tokenizer,
+            benchmark=bench,
+            items=items,
+            few_shot=args.few_shot,
+            math_exemplars=math_exemplars,
+            mmlu_exemplars=mmlu_exemplars,
+            n_samples=n_samp,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            max_new_tokens=args.max_new_tokens,
+            batch_size=args.batch_size,
+            device=device,
+            predictions_path=run_dir / f"{bench}.jsonl",
+        )
+        benchmark_summaries[bench] = summary
+        print(
+            f"[eval:{run_name}] {bench}: "
+            f"strict={100*summary['strict_acc']:.1f}% "
+            f"lenient={100*summary['lenient_acc']:.1f}% "
+            f"xml={100*summary['xml_valid_rate']:.1f}% "
+            f"mean_tok={summary['mean_gen_tokens']:.1f} ({summary['elapsed_sec']}s)",
+            flush=True,
+        )
+
+    run_payload = {
+        "run_name": run_name,
+        "model_path": args.model_path,
+        "few_shot": args.few_shot,
+        "seed": args.seed,
+        "benchmarks": benchmark_summaries,
+    }
+    with (run_dir / "summary.json").open("w", encoding="utf-8") as fh:
+        json.dump(run_payload, fh, indent=2)
+
+    md = render_summary_markdown(output_dir, benchmarks=benchmarks)
+    print("\n" + md, flush=True)
+
+
+if __name__ == "__main__":
+    main()
