@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -17,6 +18,12 @@ from scripts.cache_sets import (
     build_set_cache,
     extract_source_candidates,
     summarize_and_inspect_cache,
+)
+from scripts.train import (
+    collate_cached_batch,
+    parse_args as train_parse_args,
+    prepare_training_records,
+    train_loop,
 )
 from src.formatting import (
     format_few_shot_prompt,
@@ -996,3 +1003,279 @@ def test_cache_sets_sliding_window_and_edge_cases(capsys):
         build_set_cache(std_model, tokenizer, sw_examples, exemplars, batch_size=0, inspect_n=0)
     with pytest.raises(ValueError, match="k_alt"):
         build_set_cache(std_model, tokenizer, sw_examples, exemplars, k_alt=-1, inspect_n=0)
+
+
+def _build_variable_length_set_cache_pt(tmp_path: Path) -> tuple[Path, _TinyByteTokenizer]:
+    """Create a real cache_sets.py .pt file with 8 variable-length examples on CPU."""
+    tokenizer = _TinyByteTokenizer()
+    base_model = _make_tiny_qwen3(seed=404).eval()
+    exemplars = [
+        {
+            "question": "Compute 2 + 3.",
+            "reasoning": "Add 2 and 3 to get 5.",
+            "answer": "5",
+        }
+    ]
+    raw_examples = [
+        ("1+1?", "2.", "2"),
+        ("Find 10 + 20 + 30 step by step.", "10 + 20 = 30 and 30 + 30 = 60.", "60"),
+        ("Compute 4 * 5.", "Four times five equals twenty, so 20.", "20"),
+        ("What is 9 - 2?", "9 minus 2 is 7.", "7"),
+        (
+            "Sum the first four positive integers carefully.",
+            "1 + 2 = 3, 3 + 3 = 6, and 6 + 4 = 10.",
+            "10",
+        ),
+        ("3*3?", "9.", "9"),
+        ("Evaluate 15 - 6 + 2.", "15 - 6 = 9, then 9 + 2 = 11.", "11"),
+        ("Compute 8 + 7 + 6.", "Adding 8, 7, and 6 yields 21.", "21"),
+    ]
+    examples = [
+        {
+            "question": q,
+            "reasoning": r,
+            "answer": a,
+            "target_text": format_target(r, a),
+        }
+        for q, r, a in raw_examples
+    ]
+    records, stats = build_set_cache(
+        model=base_model,
+        tokenizer=tokenizer,
+        examples=examples,
+        exemplars=exemplars,
+        max_target_tokens=256,
+        max_fs_seq_len=1024,
+        batch_size=3,
+        k_alt=7,
+        tau_abs=0.002,
+        tau_rel=0.25,
+        k_max=8,
+        inspect_n=0,
+        device="cpu",
+        log_every=0,
+    )
+    assert len(records) == 8
+    cache_path = tmp_path / "tiny_sets.pt"
+    torch.save({"metadata": {"model_id": "tiny-qwen3", **stats}, "records": records}, cache_path)
+    return cache_path, tokenizer
+
+
+def test_train_set_nll_and_baselines_from_cache_sets_pt(tmp_path: Path):
+    cache_path, tokenizer = _build_variable_length_set_cache_pt(tmp_path)
+    payload = torch.load(cache_path, map_location="cpu", weights_only=False)
+    records = payload["records"]
+
+    # CLI argument parsing check for Set-NLL flags
+    parsed = train_parse_args(
+        [
+            "--cache_path",
+            str(cache_path),
+            "--mode",
+            "set_nll",
+            "--output_dir",
+            str(tmp_path / "cli_out"),
+            "--set_source",
+            "fs_priv",
+            "--tau_abs",
+            "0.03",
+            "--tau_rel",
+            "0.2",
+            "--k_max",
+            "6",
+        ]
+    )
+    assert parsed.mode == "set_nll"
+    assert parsed.set_source == "fs_priv"
+    assert parsed.tau_abs == pytest.approx(0.03)
+    assert parsed.tau_rel == pytest.approx(0.2)
+    assert parsed.k_max == 6
+
+    # Verify variable-length collation aligns s_ids 1-to-1 with labels
+    prep_sets, set_diag = prepare_training_records(
+        records,
+        mode="set_nll",
+        set_source="fs_overlap",
+        tau_abs=0.002,
+        tau_rel=0.25,
+        k_max=8,
+    )
+    assert set_diag is not None
+    assert set_diag["set_source"] == "fs_overlap"
+    assert set_diag["mean_set_size"] > 1.0
+    mb = collate_cached_batch(prep_sets[:3], pad_token_id=tokenizer.pad_token_id)
+    assert mb["s_ids"] is not None
+    assert mb["s_ids"].dtype == torch.int32
+    assert mb["s_ids"].shape == (*mb["labels"].shape, 8)
+    valid_mask = mb["labels"] != -100
+    assert torch.equal(mb["s_ids"][:, :, 0][valid_mask].long(), mb["labels"][valid_mask])
+    assert (mb["s_ids"][~valid_mask] == -1).all()
+
+    # Smoke-train sft, dft, set_nll (all 3 sources), and norm_sft on variable-length
+    # micro_batch_size=2, grad_accum_steps=2 (global_batch_size=4 -> 2 optimizer steps).
+    runs = [
+        ("sft", "fs_overlap"),
+        ("dft", "fs_overlap"),
+        ("set_nll", "fs_blind"),
+        ("set_nll", "fs_priv"),
+        ("set_nll", "fs_overlap"),
+        ("norm_sft", "fs_overlap"),
+    ]
+    for mode, src in runs:
+        model = _make_tiny_qwen3(seed=505)
+        run_dir = tmp_path / f"run_{mode}_{src}"
+        telemetry = train_loop(
+            model=model,
+            records=records,
+            pad_token_id=tokenizer.pad_token_id,
+            mode=mode,
+            output_dir=run_dir,
+            lr=1e-3,
+            global_batch_size=4,
+            micro_batch_size=2,
+            epochs=1,
+            warmup_ratio=0.5,
+            seed=42,
+            log_every=1,
+            gradient_checkpointing=True,
+            device="cpu",
+            save_final=True,
+            set_source=src,
+            tau_abs=0.002,
+            tau_rel=0.25,
+            k_max=8,
+        )
+        assert len(telemetry) == 2
+        assert (run_dir / "final").exists()
+        metrics_file = run_dir / "metrics.jsonl"
+        assert metrics_file.exists()
+        rows = [json.loads(line) for line in metrics_file.read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 2
+
+        for row in rows:
+            assert math.isfinite(row["loss"]) and row["loss"] > 0.0
+            assert math.isfinite(row["grad_norm"]) and row["grad_norm"] > 0.0
+            assert math.isfinite(row["lr"]) and row["lr"] > 0.0
+            assert math.isfinite(row["nll_unweighted"])
+            if mode in ("set_nll", "norm_sft"):
+                for key in (
+                    "mean_M_t",
+                    "mean_p_ystar",
+                    "alt_mass_share",
+                    "mean_set_size",
+                    "singleton_frac",
+                ):
+                    assert key in row and math.isfinite(row[key])
+                assert row["mean_set_size"] > 1.0
+            else:
+                for key in ("mean_p_zs", "mean_q0", "mean_weight", "frac_weight_lt_005"):
+                    assert key in row and math.isfinite(row[key])
+
+        if mode in ("set_nll", "norm_sft"):
+            diag_file = run_dir / "set_diagnostics.json"
+            assert diag_file.exists()
+            diag = json.loads(diag_file.read_text(encoding="utf-8"))
+            assert diag["set_source"] == src
+            assert diag["k_max"] == 8
+            assert diag["mean_set_size"] > 1.0
+
+    # Cache schema compatibility errors & backward compatibility
+    legacy_q0_records = [
+        {
+            "prompt_zs_ids": rec["prompt_zs_ids"],
+            "target_ids": rec["target_ids"],
+            "q0_probs": rec["q0_probs"],
+        }
+        for rec in records
+    ]
+    for mode in ("set_nll", "norm_sft"):
+        with pytest.raises(ValueError, match="cache_q0.py"):
+            prepare_training_records(legacy_q0_records, mode=mode, set_source="fs_overlap")
+
+    no_q0_set_records = [
+        {k: v for k, v in rec.items() if k != "q0_probs"}
+        for rec in records
+    ]
+    with pytest.raises(ValueError, match="q0_probs"):
+        prepare_training_records(no_q0_set_records, mode="dft_bridge")
+
+    # sft and dft still work cleanly on a cache_sets.py file even without q0_probs
+    for mode in ("sft", "dft"):
+        prep, diag = prepare_training_records(no_q0_set_records, mode=mode)
+        assert len(prep) == 8 and diag is None
+        collated = collate_cached_batch(prep[:2], pad_token_id=tokenizer.pad_token_id)
+        assert collated["q0_probs"] is None
+
+
+def test_singleton_training_equivalence_sft_set_nll_norm_sft(tmp_path: Path):
+    cache_path, tokenizer = _build_variable_length_set_cache_pt(tmp_path)
+    records = torch.load(cache_path, map_location="cpu", weights_only=False)["records"]
+
+    init_model = _make_tiny_qwen3(seed=707)
+    init_state = {k: v.detach().clone() for k, v in init_model.state_dict().items()}
+
+    trained_models: dict[str, Qwen3ForCausalLM] = {}
+    trained_rows: dict[str, list[dict[str, float]]] = {}
+
+    # tau_abs=2.0 forces every single target position to singleton {y_star}.
+    for mode in ("sft", "set_nll", "norm_sft"):
+        model = _make_tiny_qwen3(seed=707)
+        run_dir = tmp_path / f"singleton_{mode}"
+        rows = train_loop(
+            model=model,
+            records=records,
+            pad_token_id=tokenizer.pad_token_id,
+            mode=mode,
+            output_dir=run_dir,
+            lr=1e-3,
+            global_batch_size=4,
+            micro_batch_size=2,
+            epochs=1,
+            warmup_ratio=0.5,
+            seed=42,
+            log_every=1,
+            gradient_checkpointing=True,
+            device="cpu",
+            save_final=False,
+            set_source="fs_overlap",
+            tau_abs=2.0,
+            tau_rel=0.25,
+            k_max=8,
+        )
+        assert len(rows) == 2
+        if mode in ("set_nll", "norm_sft"):
+            for r in rows:
+                assert r["singleton_frac"] == pytest.approx(1.0)
+                assert r["mean_set_size"] == pytest.approx(1.0)
+                assert r["alt_mass_share"] == pytest.approx(0.0, abs=1e-6)
+        trained_models[mode] = model
+        trained_rows[mode] = rows
+
+    # Step-by-step loss, nll, and grad_norm equivalence across 2 optimizer steps
+    for step_i in range(2):
+        sft_r = trained_rows["sft"][step_i]
+        for mode in ("set_nll", "norm_sft"):
+            r = trained_rows[mode][step_i]
+            assert r["loss"] == pytest.approx(sft_r["loss"], rel=1e-5, abs=1e-6)
+            assert r["nll_unweighted"] == pytest.approx(sft_r["nll_unweighted"], rel=1e-5, abs=1e-6)
+            assert r["grad_norm"] == pytest.approx(sft_r["grad_norm"], rel=1e-5, abs=1e-6)
+
+    # Confirm weights actually moved from initialization AND match bit-closely across all 3 modes
+    sft_state = trained_models["sft"].state_dict()
+    set_state = trained_models["set_nll"].state_dict()
+    norm_state = trained_models["norm_sft"].state_dict()
+
+    moved = any(
+        not torch.allclose(sft_state[k], init_state[k], atol=1e-6, rtol=0.0)
+        for k in init_state
+        if init_state[k].is_floating_point()
+    )
+    assert moved, "Expected optimizer steps to update model parameters."
+
+    for name in sft_state:
+        assert torch.allclose(set_state[name], sft_state[name], atol=1e-5, rtol=1e-5), (
+            f"Parameter mismatch between set_nll and sft for {name}"
+        )
+        assert torch.allclose(norm_state[name], sft_state[name], atol=1e-5, rtol=1e-5), (
+            f"Parameter mismatch between norm_sft and sft for {name}"
+        )

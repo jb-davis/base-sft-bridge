@@ -1,15 +1,19 @@
-"""Full-parameter bfloat16 AdamW trainer for SFT vs. DFT vs. DFT-Bridge."""
+"""Full-parameter bfloat16 AdamW trainer for SFT, DFT, DFT-Bridge, Set-NLL, and Norm-SFT."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import math
+import os
 import random
 import sys
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+os.environ.setdefault("USE_TF", "0")
+os.environ.setdefault("USE_FLAX", "0")
 
 import numpy as np
 import torch
@@ -19,7 +23,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.losses import VALID_LOSS_MODES, compute_weighted_sft_loss
+from src.losses import (
+    VALID_LOSS_MODES,
+    VALID_SET_LOSS_MODES,
+    compute_set_loss,
+    compute_weighted_sft_loss,
+)
+from src.sets import materialize_token_sets
+
+ALL_TRAIN_MODES: tuple[str, ...] = ("sft", "dft", "dft_bridge", "set_nll", "norm_sft")
+SET_SOURCES: tuple[str, ...] = ("fs_blind", "fs_priv", "fs_overlap")
 
 DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
@@ -45,56 +58,269 @@ def resolve_dtype(dtype_name: str, device: torch.device) -> torch.dtype:
     return dtype
 
 
+def prepare_training_records(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    mode: str,
+    set_source: str = "fs_overlap",
+    tau_abs: float = 0.05,
+    tau_rel: float = 0.25,
+    k_max: int = 8,
+) -> tuple[list[dict[str, torch.Tensor]], dict[str, Any] | None]:
+    """Validate cache schema for ``mode`` and materialize per-example ``target_s_ids`` once.
+
+    Supports both ``scripts/cache_sets.py`` and legacy ``scripts/cache_q0.py`` caches:
+    - ``set_nll`` / ``norm_sft``: requires ``set_source`` candidate dicts (or pre-materialized
+      ``target_s_ids``), materializes ``[T_target, k_max]`` ``int32`` sets once, and returns
+      global set diagnostics (``set_source``, ``tau_abs``, ``tau_rel``, ``k_max``,
+      ``mean_set_size``, ``singleton_frac``).
+    - ``dft_bridge``: requires ``q0_probs`` on every record.
+    - ``sft`` / ``dft``: accepts either cache format (preserving ``q0_probs`` when present).
+    """
+    if mode not in ALL_TRAIN_MODES:
+        raise ValueError(f"Unsupported mode {mode!r}; choose from {list(ALL_TRAIN_MODES)}.")
+
+    if mode in VALID_SET_LOSS_MODES:
+        if set_source not in SET_SOURCES:
+            raise ValueError(
+                f"Unsupported set_source {set_source!r}; choose from {list(SET_SOURCES)}."
+            )
+        if k_max < 1:
+            raise ValueError(f"k_max must be >= 1, got {k_max}.")
+
+        if not records:
+            return [], {
+                "set_source": set_source,
+                "tau_abs": float(tau_abs),
+                "tau_rel": float(tau_rel),
+                "k_max": int(k_max),
+                "mean_set_size": 0.0,
+                "singleton_frac": 0.0,
+                "total_target_tokens": 0,
+            }
+
+        # Check if records already carry pre-materialized target_s_ids.
+        if all("target_s_ids" in rec for rec in records):
+            prepared_pre: list[dict[str, torch.Tensor]] = []
+            total_tokens = 0
+            total_size = 0
+            total_singletons = 0
+            for idx, rec in enumerate(records):
+                t_ids = rec["target_ids"]
+                s_ids = rec["target_s_ids"].to(dtype=torch.int32)
+                if s_ids.ndim != 2 or s_ids.shape[0] != t_ids.numel():
+                    raise ValueError(
+                        f"Record {idx} target_s_ids shape {tuple(s_ids.shape)} does not match "
+                        f"target_ids length {t_ids.numel()}."
+                    )
+                sizes = (s_ids >= 0).sum(dim=-1)
+                total_tokens += int(sizes.numel())
+                total_size += int(sizes.sum().item())
+                total_singletons += int((sizes == 1).sum().item())
+                prepared_pre.append(
+                    {
+                        "prompt_zs_ids": rec["prompt_zs_ids"],
+                        "target_ids": t_ids,
+                        "target_s_ids": s_ids,
+                    }
+                )
+            denom = max(total_tokens, 1)
+            return prepared_pre, {
+                "set_source": set_source,
+                "tau_abs": float(tau_abs),
+                "tau_rel": float(tau_rel),
+                "k_max": int(prepared_pre[0]["target_s_ids"].shape[-1]),
+                "mean_set_size": float(total_size) / float(denom),
+                "singleton_frac": float(total_singletons) / float(denom),
+                "total_target_tokens": total_tokens,
+            }
+
+        target_list: list[torch.Tensor] = []
+        alt_ids_list: list[torch.Tensor] = []
+        alt_scores_list: list[torch.Tensor] = []
+        max_score_list: list[torch.Tensor] = []
+        lengths: list[int] = []
+
+        for idx, rec in enumerate(records):
+            if "prompt_zs_ids" not in rec or "target_ids" not in rec:
+                raise ValueError(
+                    f"Record {idx} is missing required 'prompt_zs_ids' or 'target_ids'."
+                )
+            if set_source not in rec or not isinstance(rec[set_source], Mapping):
+                raise ValueError(
+                    f"Mode {mode!r} requires candidate sets for source {set_source!r}, "
+                    f"but record {idx} is missing {set_source!r} "
+                    f"(did you pass a cache_q0.py file instead of a cache_sets.py file?)."
+                )
+            src_block = rec[set_source]
+            for req_key in ("alt_ids", "alt_scores", "max_score"):
+                if req_key not in src_block:
+                    raise ValueError(
+                        f"Record {idx}[{set_source!r}] is missing required tensor {req_key!r}."
+                    )
+
+            t_ids = rec["target_ids"]
+            t_len = int(t_ids.numel())
+            if src_block["alt_ids"].shape[0] != t_len or src_block["max_score"].numel() != t_len:
+                raise ValueError(
+                    f"Record {idx}[{set_source!r}] length mismatch against target_ids ({t_len})."
+                )
+            target_list.append(t_ids)
+            alt_ids_list.append(src_block["alt_ids"])
+            alt_scores_list.append(src_block["alt_scores"])
+            max_score_list.append(src_block["max_score"])
+            lengths.append(t_len)
+
+        all_s_ids = materialize_token_sets(
+            target_ids=torch.cat(target_list, dim=0),
+            alt_ids=torch.cat(alt_ids_list, dim=0),
+            alt_scores=torch.cat(alt_scores_list, dim=0),
+            max_score=torch.cat(max_score_list, dim=0),
+            tau_abs=tau_abs,
+            tau_rel=tau_rel,
+            k_max=k_max,
+        )
+        sizes = (all_s_ids >= 0).sum(dim=-1)
+        total_tokens = int(sizes.numel())
+        denom = max(total_tokens, 1)
+        set_diagnostics = {
+            "set_source": set_source,
+            "tau_abs": float(tau_abs),
+            "tau_rel": float(tau_rel),
+            "k_max": int(k_max),
+            "mean_set_size": float(sizes.sum().item()) / float(denom),
+            "singleton_frac": float((sizes == 1).sum().item()) / float(denom),
+            "total_target_tokens": total_tokens,
+        }
+
+        split_s_ids = torch.split(all_s_ids, lengths, dim=0)
+        prepared_set: list[dict[str, torch.Tensor]] = []
+        for rec, s_ids_i in zip(records, split_s_ids):
+            prepared_set.append(
+                {
+                    "prompt_zs_ids": rec["prompt_zs_ids"],
+                    "target_ids": rec["target_ids"],
+                    "target_s_ids": s_ids_i.contiguous(),
+                }
+            )
+        return prepared_set, set_diagnostics
+
+    # Weighted SFT / DFT / DFT-Bridge modes
+    prepared_weighted: list[dict[str, torch.Tensor]] = []
+    for idx, rec in enumerate(records):
+        if "prompt_zs_ids" not in rec or "target_ids" not in rec:
+            raise ValueError(
+                f"Record {idx} is missing required 'prompt_zs_ids' or 'target_ids'."
+            )
+        q0 = rec.get("q0_probs")
+        if mode == "dft_bridge" and q0 is None:
+            raise ValueError(
+                f"Mode 'dft_bridge' requires 'q0_probs' on every cached record, "
+                f"but record {idx} is missing 'q0_probs'."
+            )
+        item: dict[str, torch.Tensor] = {
+            "prompt_zs_ids": rec["prompt_zs_ids"],
+            "target_ids": rec["target_ids"],
+        }
+        if q0 is not None:
+            item["q0_probs"] = q0
+        prepared_weighted.append(item)
+
+    return prepared_weighted, None
+
+
 def collate_cached_batch(
-    records: Sequence[Mapping[str, torch.Tensor]],
+    records: Sequence[Mapping[str, Any]],
     pad_token_id: int,
-) -> dict[str, torch.Tensor]:
-    """Collate cached ``(prompt_zs_ids, target_ids, q0_probs)`` records into right-padded tensors."""
+) -> dict[str, torch.Tensor | None]:
+    """Collate cached records into right-padded tensors aligned 1-to-1 with ``labels``.
+
+    Supports:
+    - Weighted/legacy records with ``prompt_zs_ids``, ``target_ids``, and optional ``q0_probs``.
+    - Set-NLL records with ``prompt_zs_ids``, ``target_ids``, and ``target_s_ids``
+      (producing ``s_ids`` of shape ``[B, L_max, k_max]`` ``int32`` filled with ``-1`` on
+      prompt and right-padding positions).
+    """
     batch_size = len(records)
-    seqs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    has_q0 = all(rec.get("q0_probs") is not None for rec in records)
+    has_sets = all(rec.get("target_s_ids") is not None for rec in records)
+
+    seqs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, int]] = []
     max_len = 0
+    k_max: int | None = None
 
     for rec in records:
         prompt_ids = rec["prompt_zs_ids"].to(dtype=torch.long)
         target_ids = rec["target_ids"].to(dtype=torch.long)
-        q0_target = rec["q0_probs"].to(dtype=torch.float32)
+        p_len = int(prompt_ids.numel())
+        t_len = int(target_ids.numel())
 
-        if target_ids.numel() != q0_target.numel():
-            raise ValueError(
-                f"Mismatched target_ids ({target_ids.numel()}) and q0_probs ({q0_target.numel()})."
+        q0_full: torch.Tensor | None = None
+        if has_q0:
+            q0_target = rec["q0_probs"].to(dtype=torch.float32)
+            if t_len != q0_target.numel():
+                raise ValueError(
+                    f"Mismatched target_ids ({t_len}) and q0_probs ({q0_target.numel()})."
+                )
+            q0_full = torch.cat(
+                [torch.zeros(p_len, dtype=torch.float32), q0_target],
+                dim=0,
             )
+
+        target_s_ids: torch.Tensor | None = None
+        if has_sets:
+            target_s_ids = rec["target_s_ids"].to(dtype=torch.int32)
+            if target_s_ids.ndim != 2 or target_s_ids.shape[0] != t_len:
+                raise ValueError(
+                    f"Mismatched target_ids ({t_len}) and target_s_ids shape "
+                    f"{tuple(target_s_ids.shape)}."
+                )
+            cur_k = int(target_s_ids.shape[1])
+            if k_max is None:
+                k_max = cur_k
+            elif cur_k != k_max:
+                raise ValueError(
+                    f"Inconsistent k_max in batch: expected {k_max}, got {cur_k}."
+                )
 
         input_ids = torch.cat([prompt_ids, target_ids], dim=0)
         labels = torch.cat(
-            [torch.full((prompt_ids.numel(),), -100, dtype=torch.long), target_ids],
+            [torch.full((p_len,), -100, dtype=torch.long), target_ids],
             dim=0,
         )
-        q0_full = torch.cat(
-            [torch.zeros(prompt_ids.numel(), dtype=torch.float32), q0_target],
-            dim=0,
-        )
-        seqs.append((input_ids, labels, q0_full))
+        seqs.append((input_ids, labels, q0_full, target_s_ids, p_len))
         if input_ids.numel() > max_len:
             max_len = input_ids.numel()
 
     batch_input_ids = torch.full((batch_size, max_len), int(pad_token_id), dtype=torch.long)
     batch_attention_mask = torch.zeros((batch_size, max_len), dtype=torch.long)
     batch_labels = torch.full((batch_size, max_len), -100, dtype=torch.long)
-    batch_q0 = torch.zeros((batch_size, max_len), dtype=torch.float32)
+    batch_q0 = torch.zeros((batch_size, max_len), dtype=torch.float32) if has_q0 else None
+    batch_s_ids = (
+        torch.full((batch_size, max_len, k_max), -1, dtype=torch.int32)
+        if (has_sets and k_max is not None)
+        else None
+    )
 
-    for b, (inp, lab, q0) in enumerate(seqs):
-        seq_len = inp.numel()
+    for b, (inp, lab, q0, t_s_ids, p_len) in enumerate(seqs):
+        seq_len = int(inp.numel())
         batch_input_ids[b, :seq_len] = inp
         batch_attention_mask[b, :seq_len] = 1
         batch_labels[b, :seq_len] = lab
-        batch_q0[b, :seq_len] = q0
+        if batch_q0 is not None and q0 is not None:
+            batch_q0[b, :seq_len] = q0
+        if batch_s_ids is not None and t_s_ids is not None:
+            batch_s_ids[b, p_len:seq_len, :] = t_s_ids
 
-    return {
+    out: dict[str, torch.Tensor | None] = {
         "input_ids": batch_input_ids,
         "attention_mask": batch_attention_mask,
         "labels": batch_labels,
         "q0_probs": batch_q0,
     }
+    if batch_s_ids is not None:
+        out["s_ids"] = batch_s_ids
+    return out
 
 
 def cosine_lr_multiplier(step: int, total_steps: int, warmup_steps: int) -> float:
@@ -133,7 +359,7 @@ def build_optimizer(
 
 def train_loop(
     model: torch.nn.Module,
-    records: Sequence[Mapping[str, torch.Tensor]],
+    records: Sequence[Mapping[str, Any]],
     *,
     pad_token_id: int,
     mode: str,
@@ -152,10 +378,19 @@ def train_loop(
     device: torch.device | str = "cpu",
     tokenizer: Any | None = None,
     save_final: bool = True,
+    set_source: str = "fs_overlap",
+    tau_abs: float = 0.05,
+    tau_rel: float = 0.25,
+    k_max: int = 8,
 ) -> list[dict[str, Any]]:
     """Run deterministic full-parameter training over cached records."""
-    if mode not in VALID_LOSS_MODES:
-        raise ValueError(f"Unsupported mode {mode!r}; choose from {sorted(VALID_LOSS_MODES)}.")
+    if mode not in ALL_TRAIN_MODES:
+        raise ValueError(f"Unsupported mode {mode!r}; choose from {list(ALL_TRAIN_MODES)}.")
+    if micro_batch_size < 1 or global_batch_size < 1:
+        raise ValueError(
+            f"micro_batch_size ({micro_batch_size}) and global_batch_size "
+            f"({global_batch_size}) must both be >= 1."
+        )
     if global_batch_size % micro_batch_size != 0:
         raise ValueError(
             f"global_batch_size ({global_batch_size}) must be divisible by "
@@ -164,6 +399,26 @@ def train_loop(
     if len(records) < global_batch_size:
         raise ValueError(
             f"Dataset has {len(records)} examples, fewer than global_batch_size={global_batch_size}."
+        )
+
+    is_set_mode = mode in VALID_SET_LOSS_MODES
+    prepared_records, set_diagnostics = prepare_training_records(
+        records,
+        mode=mode,
+        set_source=set_source,
+        tau_abs=tau_abs,
+        tau_rel=tau_rel,
+        k_max=k_max,
+    )
+
+    if set_diagnostics is not None:
+        print(
+            f"[train:{mode}] Materialized sets: source={set_diagnostics['set_source']} "
+            f"tau_abs={set_diagnostics['tau_abs']} tau_rel={set_diagnostics['tau_rel']} "
+            f"k_max={set_diagnostics['k_max']} "
+            f"mean_set_size={set_diagnostics['mean_set_size']:.4f} "
+            f"singleton_frac={set_diagnostics['singleton_frac']:.4f}",
+            flush=True,
         )
 
     set_seed(seed)
@@ -176,18 +431,28 @@ def train_loop(
     model.train()
 
     grad_accum_steps = global_batch_size // micro_batch_size
-    steps_per_epoch = len(records) // global_batch_size
+    steps_per_epoch = len(prepared_records) // global_batch_size
     total_steps = steps_per_epoch * epochs
     if max_steps > 0:
         total_steps = min(total_steps, max_steps)
-    warmup_steps = max(1, int(total_steps * warmup_ratio)) if warmup_ratio > 0 and total_steps > 1 else 0
+    warmup_steps = (
+        max(1, int(total_steps * warmup_ratio))
+        if warmup_ratio > 0 and total_steps > 1
+        else 0
+    )
 
     optimizer = build_optimizer(model, lr=lr, weight_decay=weight_decay)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    telemetry_path = output_dir / "train_metrics.jsonl"
-    if telemetry_path.exists():
-        telemetry_path.unlink()
+    if set_diagnostics is not None:
+        with (output_dir / "set_diagnostics.json").open("w", encoding="utf-8") as fh:
+            json.dump(set_diagnostics, fh, indent=2)
+
+    metrics_path = output_dir / "metrics.jsonl"
+    legacy_metrics_path = output_dir / "train_metrics.jsonl"
+    for p in (metrics_path, legacy_metrics_path):
+        if p.exists():
+            p.unlink()
 
     telemetry_rows: list[dict[str, Any]] = []
     global_step = 0
@@ -198,7 +463,7 @@ def train_loop(
 
         gen = torch.Generator()
         gen.manual_seed(seed + epoch)
-        perm = torch.randperm(len(records), generator=gen).tolist()
+        perm = torch.randperm(len(prepared_records), generator=gen).tolist()
 
         for step_idx in range(steps_per_epoch):
             if global_step >= total_steps:
@@ -210,13 +475,17 @@ def train_loop(
 
             # Build micro-batches and compute exact total supervised target tokens across
             # the full global batch so gradient accumulation matches a single global batch.
-            micro_batches: list[dict[str, torch.Tensor]] = []
+            micro_batches: list[dict[str, torch.Tensor | None]] = []
             micro_token_counts: list[int] = []
             for mb_idx in range(grad_accum_steps):
                 mb_slice = step_indices[
                     mb_idx * micro_batch_size : (mb_idx + 1) * micro_batch_size
                 ]
-                mb = collate_cached_batch([records[i] for i in mb_slice], pad_token_id=pad_token_id)
+                mb = collate_cached_batch(
+                    [prepared_records[i] for i in mb_slice],
+                    pad_token_id=pad_token_id,
+                )
+                assert mb["labels"] is not None
                 n_tok = int((mb["labels"][:, 1:] != -100).sum().item())
                 micro_batches.append(mb)
                 micro_token_counts.append(n_tok)
@@ -225,33 +494,64 @@ def train_loop(
             optimizer.zero_grad(set_to_none=True)
 
             agg_loss = 0.0
-            agg_metrics = {
-                "nll_unweighted": 0.0,
-                "mean_p_zs": 0.0,
-                "mean_q0": 0.0,
-                "mean_weight": 0.0,
-                "frac_weight_lt_005": 0.0,
-            }
+            if is_set_mode:
+                agg_metrics = {
+                    "nll_unweighted": 0.0,
+                    "mean_M_t": 0.0,
+                    "mean_p_ystar": 0.0,
+                    "alt_mass_share": 0.0,
+                    "mean_set_size": 0.0,
+                    "singleton_frac": 0.0,
+                }
+            else:
+                agg_metrics = {
+                    "nll_unweighted": 0.0,
+                    "mean_p_zs": 0.0,
+                    "mean_q0": 0.0,
+                    "mean_weight": 0.0,
+                    "frac_weight_lt_005": 0.0,
+                }
 
             for mb, mb_tokens in zip(micro_batches, micro_token_counts):
                 if mb_tokens == 0:
                     continue
+                assert mb["input_ids"] is not None
+                assert mb["attention_mask"] is not None
+                assert mb["labels"] is not None
+
                 input_ids = mb["input_ids"].to(device, non_blocking=True)
                 attention_mask = mb["attention_mask"].to(device, non_blocking=True)
                 labels = mb["labels"].to(device, non_blocking=True)
-                q0_probs = mb["q0_probs"].to(device, non_blocking=True)
 
                 outputs = model(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     use_cache=False,
                 )
-                mb_loss, mb_metrics = compute_weighted_sft_loss(
-                    logits=outputs.logits,
-                    labels=labels,
-                    q0_probs=q0_probs,
-                    mode=mode,
-                )
+
+                if is_set_mode:
+                    assert mb.get("s_ids") is not None
+                    s_ids = mb["s_ids"].to(device, non_blocking=True)
+                    mb_loss, mb_metrics = compute_set_loss(
+                        logits=outputs.logits,
+                        labels=labels,
+                        s_ids=s_ids,
+                        mode=mode,
+                    )
+                else:
+                    q0_tensor = mb["q0_probs"]
+                    q0_probs = (
+                        q0_tensor.to(device, non_blocking=True)
+                        if q0_tensor is not None
+                        else None
+                    )
+                    mb_loss, mb_metrics = compute_weighted_sft_loss(
+                        logits=outputs.logits,
+                        labels=labels,
+                        q0_probs=q0_probs,
+                        mode=mode,
+                    )
+
                 token_weight = float(mb_tokens) / float(step_total_tokens)
                 (mb_loss * token_weight).backward()
 
@@ -289,17 +589,34 @@ def train_loop(
                     "step_time_sec": round(step_time, 3),
                 }
                 telemetry_rows.append(row)
-                with telemetry_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(row) + "\n")
-                print(
-                    f"[train:{mode}] step={global_step}/{total_steps} "
-                    f"epoch={row['epoch']:.2f} lr={current_lr:.2e} "
-                    f"loss={agg_loss:.4f} nll={agg_metrics['nll_unweighted']:.4f} "
-                    f"p_zs={agg_metrics['mean_p_zs']:.3f} q0={agg_metrics['mean_q0']:.3f} "
-                    f"w={agg_metrics['mean_weight']:.3f} w<0.05={agg_metrics['frac_weight_lt_005']:.3f} "
-                    f"gnorm={grad_norm:.2f} ({step_time:.2f}s)",
-                    flush=True,
-                )
+                serialized = json.dumps(row) + "\n"
+                with metrics_path.open("a", encoding="utf-8") as fh:
+                    fh.write(serialized)
+                with legacy_metrics_path.open("a", encoding="utf-8") as fh:
+                    fh.write(serialized)
+                if is_set_mode:
+                    print(
+                        f"[train:{mode}] step={global_step}/{total_steps} "
+                        f"epoch={row['epoch']:.2f} lr={current_lr:.2e} "
+                        f"loss={agg_loss:.4f} nll={agg_metrics['nll_unweighted']:.4f} "
+                        f"M_t={agg_metrics['mean_M_t']:.3f} p_y={agg_metrics['mean_p_ystar']:.3f} "
+                        f"alt_share={agg_metrics['alt_mass_share']:.3f} "
+                        f"|S|={agg_metrics['mean_set_size']:.2f} "
+                        f"sing={agg_metrics['singleton_frac']:.3f} "
+                        f"gnorm={grad_norm:.2f} ({step_time:.2f}s)",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[train:{mode}] step={global_step}/{total_steps} "
+                        f"epoch={row['epoch']:.2f} lr={current_lr:.2e} "
+                        f"loss={agg_loss:.4f} nll={agg_metrics['nll_unweighted']:.4f} "
+                        f"p_zs={agg_metrics['mean_p_zs']:.3f} q0={agg_metrics['mean_q0']:.3f} "
+                        f"w={agg_metrics['mean_weight']:.3f} "
+                        f"w<0.05={agg_metrics['frac_weight_lt_005']:.3f} "
+                        f"gnorm={grad_norm:.2f} ({step_time:.2f}s)",
+                        flush=True,
+                    )
 
     if save_final:
         final_dir = output_dir / "final"
@@ -317,12 +634,18 @@ def train_loop(
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Full-parameter bfloat16 trainer for SFT, DFT, and DFT-Bridge."
+        description=(
+            "Full-parameter bfloat16 trainer for SFT, DFT, DFT-Bridge, Set-NLL, and Norm-SFT."
+        )
     )
     parser.add_argument("--model_id", type=str, default="Qwen/Qwen3-1.7B-Base")
     parser.add_argument("--cache_path", type=str, required=True)
-    parser.add_argument("--mode", type=str, required=True, choices=sorted(VALID_LOSS_MODES))
+    parser.add_argument("--mode", type=str, required=True, choices=list(ALL_TRAIN_MODES))
     parser.add_argument("--output_dir", type=str, required=True)
+    parser.add_argument("--set_source", type=str, default="fs_overlap", choices=list(SET_SOURCES))
+    parser.add_argument("--tau_abs", type=float, default=0.05)
+    parser.add_argument("--tau_rel", type=float, default=0.25)
+    parser.add_argument("--k_max", type=int, default=8)
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--weight_decay", type=float, default=0.01)
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
@@ -362,13 +685,23 @@ def main(argv: Sequence[str] | None = None) -> None:
         flush=True,
     )
     payload = torch.load(args.cache_path, map_location="cpu", weights_only=False)
-    records = payload["records"]
+    raw_records = payload["records"]
     cache_meta = payload.get("metadata", {})
     print(
-        f"[train:{args.mode}] Loaded {len(records)} cached records "
+        f"[train:{args.mode}] Loaded {len(raw_records)} cached records "
         f"(cache model={cache_meta.get('model_id')}, mean_q0={cache_meta.get('mean_q0')})",
         flush=True,
     )
+
+    prepared_records, set_diagnostics = prepare_training_records(
+        raw_records,
+        mode=args.mode,
+        set_source=args.set_source,
+        tau_abs=args.tau_abs,
+        tau_rel=args.tau_rel,
+        k_max=args.k_max,
+    )
+    del raw_records, payload
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_id)
     if tokenizer.pad_token_id is None:
@@ -378,21 +711,20 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    config_payload: dict[str, Any] = {
+        **vars(args),
+        "resolved_dtype": str(dtype),
+        "n_records": len(prepared_records),
+        "cache_metadata": cache_meta,
+    }
+    if set_diagnostics is not None:
+        config_payload["set_diagnostics"] = set_diagnostics
     with (output_dir / "train_config.json").open("w", encoding="utf-8") as fh:
-        json.dump(
-            {
-                **vars(args),
-                "resolved_dtype": str(dtype),
-                "n_records": len(records),
-                "cache_metadata": cache_meta,
-            },
-            fh,
-            indent=2,
-        )
+        json.dump(config_payload, fh, indent=2)
 
     train_loop(
         model=model,
-        records=records,
+        records=prepared_records,
         pad_token_id=int(tokenizer.pad_token_id),
         mode=args.mode,
         output_dir=output_dir,
@@ -410,6 +742,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         device=device,
         tokenizer=tokenizer,
         save_final=True,
+        set_source=args.set_source,
+        tau_abs=args.tau_abs,
+        tau_rel=args.tau_rel,
+        k_max=args.k_max,
     )
 
 
