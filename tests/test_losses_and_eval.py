@@ -10,7 +10,11 @@ import torch.nn.functional as F
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from scripts.cache_q0 import build_q0_cache
-from scripts.eval_benchmarks import render_summary_markdown, select_stratified_mmlu_pro
+from scripts.eval_benchmarks import (
+    _clean_generated_text,
+    render_summary_markdown,
+    select_stratified_mmlu_pro,
+)
 from scripts.train import collate_cached_batch, train_loop
 from src.eval_utils import (
     extract_mmlu_choice,
@@ -239,39 +243,49 @@ def test_math_verify_thin_space_fractions_and_grading():
     assert verify_math_answer(r"\left( 3, \frac{\pi}{2} \right)", r"(3, \pi/2)")
     assert not verify_math_answer(r"\frac{1}{3}", "0.5")
 
-    # Strict vs lenient grading
-    strict_ok = grade_math_response(
-        "<reasoning>\nMultiply 500 by 2.\n</reasoning>\n<answer>\n1\\,000\n</answer>",
+    # Strict boxed vs unboxed lenient grading
+    boxed_ok = grade_math_response(
+        r"Multiply 500 by 2 to get \boxed{1\,000}.",
         "1000",
         num_gen_tokens=18,
     )
-    assert strict_ok["xml_valid"] is True
-    assert strict_ok["strict_correct"] is True
-    assert strict_ok["lenient_correct"] is True
+    assert boxed_ok["boxed_valid"] is True
+    assert boxed_ok["strict_correct"] is True
+    assert boxed_ok["acc"] is True
+    assert boxed_ok["lenient_correct"] is True
 
-    boxed_only = grade_math_response(
+    boxed_frac = grade_math_response(
         r"Compute directly: \frac{2}{4} = \boxed{\frac{1}{2}}.",
         "0.5",
         num_gen_tokens=12,
     )
-    assert boxed_only["xml_valid"] is False
-    assert boxed_only["strict_correct"] is False
-    assert boxed_only["lenient_correct"] is True
+    assert boxed_frac["boxed_valid"] is True
+    assert boxed_frac["strict_correct"] is True
+    assert boxed_frac["acc"] is True
+    assert boxed_frac["lenient_correct"] is True
 
     prose_only = grade_math_response(
         "The final value simplifies to 1000.",
         r"1\,000",
         num_gen_tokens=10,
     )
-    assert prose_only["xml_valid"] is False
+    assert prose_only["boxed_valid"] is False
     assert prose_only["strict_correct"] is False
+    assert prose_only["acc"] is False
     assert prose_only["lenient_correct"] is True
 
-    summary = summarize_eval_results([strict_ok, boxed_only, prose_only])
-    assert summary["strict_acc"] == pytest.approx(1 / 3)
+    summary = summarize_eval_results([boxed_ok, boxed_frac, prose_only])
+    assert summary["acc"] == pytest.approx(2 / 3)
+    assert summary["strict_acc"] == pytest.approx(2 / 3)
     assert summary["lenient_acc"] == pytest.approx(1.0)
-    assert summary["xml_valid_rate"] == pytest.approx(1 / 3)
+    assert summary["boxed_valid_rate"] == pytest.approx(2 / 3)
     assert summary["mean_gen_tokens"] == pytest.approx((18 + 12 + 10) / 3)
+
+    # Few-shot stop stripping trims extra generated turns cleanly
+    raw_fs_sep = "We compute 2 + 2 = \\boxed{4}.\n\n---\n\nProblem:\nNext question"
+    assert _clean_generated_text(raw_fs_sep) == "We compute 2 + 2 = \\boxed{4}."
+    raw_fs_prob = "Therefore, \\boxed{7}.\n\nProblem:\nAnother problem\n\n---\n\nMore"
+    assert _clean_generated_text(raw_fs_prob) == "Therefore, \\boxed{7}."
 
 
 def test_mmlu_pro_formatting_grading_stratification_and_summary(tmp_path: Path):
@@ -279,6 +293,7 @@ def test_mmlu_pro_formatting_grading_stratification_and_summary(tmp_path: Path):
     prompt_q = format_mmlu_pro_question("Which option is 9?", options)
     assert "A) opt_0" in prompt_q
     assert "J) opt_9" in prompt_q
+    assert r"\boxed{}" in prompt_q
 
     assert extract_mmlu_choice("J", num_options=10, strict=True) == "J"
     assert extract_mmlu_choice(r"\boxed{C}", num_options=10, strict=True) == "C"
@@ -286,13 +301,14 @@ def test_mmlu_pro_formatting_grading_stratification_and_summary(tmp_path: Path):
     assert extract_mmlu_choice("Therefore, the correct answer is (H).", num_options=10) == "H"
 
     strict_res = grade_mmlu_pro_response(
-        "<reasoning>\nOption J matches.\n</reasoning>\n<answer>\nJ\n</answer>",
+        r"Option J matches, so the answer is \boxed{J}.",
         gold_letter="J",
         num_options=10,
         num_gen_tokens=15,
     )
-    assert strict_res["xml_valid"] is True
+    assert strict_res["boxed_valid"] is True
     assert strict_res["strict_correct"] is True
+    assert strict_res["acc"] is True
     assert strict_res["lenient_correct"] is True
 
     lenient_res = grade_mmlu_pro_response(
@@ -301,8 +317,9 @@ def test_mmlu_pro_formatting_grading_stratification_and_summary(tmp_path: Path):
         num_options=10,
         num_gen_tokens=11,
     )
-    assert lenient_res["xml_valid"] is False
+    assert lenient_res["boxed_valid"] is False
     assert lenient_res["strict_correct"] is False
+    assert lenient_res["acc"] is False
     assert lenient_res["lenient_correct"] is True
 
     # Stratified subset determinism & exact size
@@ -332,10 +349,11 @@ def test_mmlu_pro_formatting_grading_stratification_and_summary(tmp_path: Path):
     # Unified Markdown summary renderer
     (tmp_path / "base_0shot").mkdir()
     (tmp_path / "base_0shot" / "summary.json").write_text(
-        '{"run_name": "base_0shot", "few_shot": false, "benchmarks": {"math500": {"strict_acc": 0.1, "lenient_acc": 0.3, "xml_valid_rate": 0.2, "mean_gen_tokens": 200.0, "n_samples": 1}}}',
+        '{"run_name": "base_0shot", "few_shot": false, "benchmarks": {"math500": {"acc": 0.1, "strict_acc": 0.1, "lenient_acc": 0.3, "boxed_valid_rate": 0.2, "mean_gen_tokens": 200.0, "n_samples": 1}}}',
         encoding="utf-8",
     )
     md = render_summary_markdown(tmp_path, benchmarks=("math500",))
     assert "base_0shot" in md
+    assert "math500 (strict / lenient / boxed)" in md
     assert "10.0% / 30.0% / 20.0%" in md
     assert (tmp_path / "summary.md").exists()

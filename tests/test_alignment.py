@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import re
-
 import pytest
 from transformers import AutoTokenizer
 
@@ -18,9 +16,16 @@ from src.data import (
 )
 from src.formatting import (
     EXEMPLAR_SEPARATOR,
+    FEW_SHOT_STOP_SEQUENCES,
     build_exemplar_block,
+    build_few_shot_prefix,
+    build_privileged_exemplar_block,
+    build_privileged_prefix,
     format_exemplar,
     format_few_shot_prompt,
+    format_privileged_exemplar,
+    format_privileged_prompt,
+    format_privileged_prompt_suffix,
     format_prompt_suffix,
     format_target,
     format_zero_shot_prompt,
@@ -28,7 +33,6 @@ from src.formatting import (
 )
 
 MODEL_ID = "Qwen/Qwen3-1.7B-Base"
-REASONING_BLOCK_RE = re.compile(r"<reasoning>\n(.*?)\n</reasoning>", flags=re.DOTALL)
 
 
 @pytest.fixture(scope="module")
@@ -66,13 +70,19 @@ def test_prompt_suffix_and_exemplar_formatting(exemplars, metamath_25):
     )
     assert build_exemplar_block(exemplars) == expected_block
 
+    assert FEW_SHOT_STOP_SEQUENCES == ["\n\n---\n\n", "\n\nProblem:"]
+
     for ex in metamath_25:
         suffix = format_prompt_suffix(ex["question"])
         prompt_zs = format_zero_shot_prompt(ex["question"])
         prompt_fs = format_few_shot_prompt(ex["question"], exemplars)
 
         assert prompt_zs == suffix
-        assert prompt_zs.endswith(f"QUESTION:\n{ex['question']}\n\nRESPONSE:\n")
+        assert prompt_zs.endswith(
+            f"Problem:\n{ex['question']}\n"
+            f"Please reason step by step, and put your final answer within \\boxed{{}}.\n\n"
+            f"Solution:\n"
+        )
         assert prompt_fs.endswith(suffix)
         assert prompt_fs == f"{expected_block}{EXEMPLAR_SEPARATOR}{suffix}"
 
@@ -145,16 +155,15 @@ def test_deduplication_and_no_marker_leakage(exemplars, metamath_all):
         assert normalize_question(ex["question"]) not in held_out
         assert normalize_question(ex["original_question"]) not in held_out
 
-        match = REASONING_BLOCK_RE.search(ex["target_text"])
-        assert match is not None
-        reasoning_body = match.group(1)
-
-        assert "####" not in reasoning_body
-        assert "the answer is:" not in reasoning_body.lower()
+        assert "<reasoning>" not in ex["target_text"]
+        assert "<answer>" not in ex["target_text"]
+        assert "####" not in ex["target_text"]
+        assert "the answer is:" not in ex["target_text"].lower()
         assert "####" not in ex["reasoning"]
         assert "the answer is:" not in ex["reasoning"].lower()
         assert "####" not in ex["answer"]
         assert "the answer is:" not in ex["answer"].lower()
+        assert extract_last_boxed(ex["target_text"]) == ex["answer"]
 
 
 def test_extract_last_boxed_nested_and_edge_cases():
@@ -190,7 +199,10 @@ def test_numinamath_exemplars_alignment_and_decontamination(tokenizer):
         assert ex["source"] == "math"
         assert 300 <= len(ex["reasoning"]) <= 1200
         assert ex["answer"] == extract_last_boxed(ex["reasoning"])
+        assert ex["target_text"] == ex["reasoning"]
         assert ex["target_text"] == format_target(ex["reasoning"], ex["answer"])
+        assert "<reasoning>" not in ex["target_text"]
+        assert "<answer>" not in ex["target_text"]
         assert ex["exemplar_text"] == format_exemplar(
             ex["question"], ex["reasoning"], ex["answer"]
         )
@@ -213,7 +225,10 @@ def test_numinamath_exemplars_alignment_and_decontamination(tokenizer):
         assert norm_q not in eval_decontam
         assert len(ex["reasoning"]) <= 3500
         assert ex["answer"]
+        assert ex["target_text"] == ex["reasoning"]
         assert ex["target_text"] == format_target(ex["reasoning"], ex["answer"])
+        assert "<reasoning>" not in ex["target_text"]
+        assert "<answer>" not in ex["target_text"]
 
         prompt_zs = format_zero_shot_prompt(ex["question"])
         prompt_fs = format_few_shot_prompt(ex["question"], math_exemplars)
@@ -233,3 +248,57 @@ def test_numinamath_exemplars_alignment_and_decontamination(tokenizer):
             target_ids_zs[:-1], skip_special_tokens=False
         ).encode("utf-8")
         assert decoded_body == ex["target_text"].encode("utf-8")
+
+
+def test_privileged_prompt_target_alignment_numinamath(tokenizer):
+    math_exemplars = load_math_exemplars(n_exemplars=4)
+    assert len(math_exemplars) == 4
+
+    priv_block = build_privileged_exemplar_block(math_exemplars)
+    assert build_few_shot_prefix(math_exemplars) == f"{build_exemplar_block(math_exemplars)}{EXEMPLAR_SEPARATOR}"
+    assert build_privileged_prefix(math_exemplars) == f"{priv_block}{EXEMPLAR_SEPARATOR}"
+    assert build_few_shot_prefix([]) == ""
+    assert build_privileged_prefix([]) == ""
+    assert format_privileged_prompt("Q?", "42", []) == format_privileged_prompt_suffix("Q?", "42")
+
+    for ex in math_exemplars:
+        expected_ex = format_privileged_exemplar(
+            ex["question"], ex["reasoning"], ex["answer"]
+        )
+        assert f"Verified Final Answer: {ex['answer']}" in expected_ex
+        assert expected_ex in priv_block
+        assert ex["target_text"] == format_target(ex["reasoning"], ex["answer"])
+
+    train_slice = load_numinamath_train(
+        n_samples=25,
+        max_chars=3500,
+        seed=42,
+        exemplars=math_exemplars,
+    )
+    assert len(train_slice) == 25
+
+    for ex in train_slice:
+        prompt_zs = format_zero_shot_prompt(ex["question"])
+        prompt_fs = format_few_shot_prompt(ex["question"], math_exemplars)
+        prompt_priv = format_privileged_prompt(
+            ex["question"], ex["answer"], math_exemplars
+        )
+
+        priv_suffix = format_privileged_prompt_suffix(ex["question"], ex["answer"])
+        assert f"Verified Final Answer: {ex['answer']}" in priv_suffix
+        assert priv_suffix.endswith(
+            f"Verified Final Answer: {ex['answer']}\n\nSolution:\n"
+        )
+        assert prompt_priv == f"{priv_block}{EXEMPLAR_SEPARATOR}{priv_suffix}"
+
+        tok_zs = tokenize_pair(tokenizer, prompt_zs, ex["target_text"])
+        tok_fs = tokenize_pair(tokenizer, prompt_fs, ex["target_text"])
+        tok_priv = tokenize_pair(tokenizer, prompt_priv, ex["target_text"])
+
+        zs_target_ids = tok_zs["input_ids"][tok_zs["prompt_len"] :]
+        fs_target_ids = tok_fs["input_ids"][tok_fs["prompt_len"] :]
+        priv_target_ids = tok_priv["input_ids"][tok_priv["prompt_len"] :]
+
+        assert zs_target_ids == fs_target_ids == priv_target_ids
+        assert priv_target_ids[-1] == tokenizer.eos_token_id
+        assert [t for t in tok_priv["labels"] if t != -100] == priv_target_ids

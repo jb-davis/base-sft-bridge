@@ -50,7 +50,7 @@ def parse_metamath_response(response_text: str) -> tuple[str, str]:
     """Extract final answer and clean reasoning body from a MetaMathQA response.
 
     Removes trailing ``#### <ans>`` and ``The answer is: <ans>`` markers from
-    the reasoning body so neither marker leaks into ``<reasoning>``.
+    the reasoning body so neither marker leaks into the solution body.
     """
     match = _TRAILING_THE_ANSWER_RE.search(response_text)
     if match is None:
@@ -279,7 +279,7 @@ def load_math_exemplars(
                 "question": problem,
                 "reasoning": solution,
                 "answer": boxed_answer,
-                "target_text": format_target(solution, boxed_answer),
+                "target_text": solution,
                 "exemplar_text": format_exemplar(problem, solution, boxed_answer),
                 "source": "math",
                 "dataset_index": str(int(idx)),
@@ -321,7 +321,7 @@ def load_numinamath_train(
     Excludes any row whose normalized ``problem`` matches any held-out exemplar or
     any test problem from ``HuggingFaceH4/MATH-500``, ``math-ai/amc23``, or
     ``math-ai/minervamath``. Shuffles deterministically with ``seed`` and returns
-    up to ``n_samples`` records formatted with ``format_target(reasoning, answer)``.
+    up to ``n_samples`` records with unmodified raw ``solution`` text as ``target_text``.
     """
     if n_samples < 0:
         raise ValueError(f"n_samples must be non-negative, got {n_samples}.")
@@ -367,7 +367,7 @@ def load_numinamath_train(
                 "question": problem,
                 "reasoning": solution,
                 "answer": answer,
-                "target_text": format_target(solution, answer),
+                "target_text": solution,
                 "source": str(row.get("source", "")),
             }
         )

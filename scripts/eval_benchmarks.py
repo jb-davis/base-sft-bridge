@@ -27,7 +27,7 @@ from src.eval_utils import (
     grade_mmlu_pro_response,
 )
 from src.formatting import (
-    EXEMPLAR_SEPARATOR,
+    FEW_SHOT_STOP_SEQUENCES,
     format_few_shot_prompt,
     format_zero_shot_prompt,
 )
@@ -225,15 +225,20 @@ def load_benchmark_items(
     return items
 
 
-def _clean_generated_text(text: str) -> str:
-    """Trim trailing few-shot delimiter artifacts if generation stopped at separator."""
-    sep_idx = text.find(EXEMPLAR_SEPARATOR)
-    if sep_idx != -1:
-        text = text[:sep_idx]
-    close_tag = "</answer>"
-    close_idx = text.find(close_tag)
-    if close_idx != -1:
-        text = text[: close_idx + len(close_tag)]
+def _clean_generated_text(
+    text: str,
+    stop_sequences: Sequence[str] = FEW_SHOT_STOP_SEQUENCES,
+) -> str:
+    """Trim generated text at the earliest stop sequence so extra few-shot turns are stripped."""
+    cut_idx: int | None = None
+    for seq in stop_sequences:
+        if not seq:
+            continue
+        idx = text.find(seq)
+        if idx != -1 and (cut_idx is None or idx < cut_idx):
+            cut_idx = idx
+    if cut_idx is not None:
+        text = text[:cut_idx]
     return text.strip()
 
 
@@ -248,6 +253,7 @@ def generate_responses_batched(
     top_p: float = 0.95,
     max_new_tokens: int = 1024,
     batch_size: int = 16,
+    stop_strings: Sequence[str] | None = FEW_SHOT_STOP_SEQUENCES,
     device: torch.device | str = "cpu",
 ) -> list[list[tuple[str, int]]]:
     """Generate ``n_samples`` completions per prompt using left-padded batching."""
@@ -265,14 +271,16 @@ def generate_responses_batched(
         for _ in range(n_samples):
             jobs.append((idx, prompt))
 
+    active_stops = list(stop_strings) if stop_strings else []
     gen_kwargs: dict[str, Any] = {
         "max_new_tokens": max_new_tokens,
         "do_sample": do_sample,
         "pad_token_id": int(tokenizer.pad_token_id),
         "eos_token_id": int(tokenizer.eos_token_id),
-        "stop_strings": ["</answer>", EXEMPLAR_SEPARATOR],
-        "tokenizer": tokenizer,
     }
+    if active_stops:
+        gen_kwargs["stop_strings"] = active_stops
+        gen_kwargs["tokenizer"] = tokenizer
     if do_sample:
         gen_kwargs["temperature"] = temperature
         gen_kwargs["top_p"] = top_p
@@ -311,7 +319,9 @@ def generate_responses_batched(
                         break
                     valid_ids.append(tid)
                 text = tokenizer.decode(valid_ids, skip_special_tokens=True)
-                results[prompt_idx].append((_clean_generated_text(text), len(valid_ids)))
+                results[prompt_idx].append(
+                    (_clean_generated_text(text, active_stops), len(valid_ids))
+                )
     finally:
         tokenizer.padding_side = orig_padding_side
 
@@ -354,6 +364,7 @@ def evaluate_benchmark(
         top_p=top_p,
         max_new_tokens=max_new_tokens,
         batch_size=batch_size,
+        stop_strings=FEW_SHOT_STOP_SEQUENCES,
         device=device,
     )
 
@@ -362,7 +373,7 @@ def evaluate_benchmark(
     lenient_scores: list[float] = []
     pass_strict_scores: list[float] = []
     pass_lenient_scores: list[float] = []
-    xml_scores: list[float] = []
+    boxed_scores: list[float] = []
     token_counts: list[int] = []
 
     for item, samples in zip(items, generations):
@@ -387,11 +398,11 @@ def evaluate_benchmark(
 
         item_strict_avg = sum(float(g["strict_correct"]) for g in graded_samples) / len(graded_samples)
         item_lenient_avg = sum(float(g["lenient_correct"]) for g in graded_samples) / len(graded_samples)
-        item_xml_avg = sum(float(g["xml_valid"]) for g in graded_samples) / len(graded_samples)
+        item_boxed_avg = sum(float(g["boxed_valid"]) for g in graded_samples) / len(graded_samples)
 
         strict_scores.append(item_strict_avg)
         lenient_scores.append(item_lenient_avg)
-        xml_scores.append(item_xml_avg)
+        boxed_scores.append(item_boxed_avg)
         pass_strict_scores.append(float(any(g["strict_correct"] for g in graded_samples)))
         pass_lenient_scores.append(float(any(g["lenient_correct"] for g in graded_samples)))
 
@@ -401,9 +412,10 @@ def evaluate_benchmark(
                 "benchmark": benchmark,
                 "gold": item["gold"],
                 "n_samples": n_samples,
+                "acc": item_strict_avg,
                 "strict_acc": item_strict_avg,
                 "lenient_acc": item_lenient_avg,
-                "xml_valid_rate": item_xml_avg,
+                "boxed_valid_rate": item_boxed_avg,
                 "samples": graded_samples,
             }
         )
@@ -415,15 +427,17 @@ def evaluate_benchmark(
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     n = max(len(items), 1)
+    mean_strict = sum(strict_scores) / n
     summary = {
         "benchmark": benchmark,
         "n_items": len(items),
         "n_samples": n_samples,
-        "strict_acc": sum(strict_scores) / n,
+        "acc": mean_strict,
+        "strict_acc": mean_strict,
         "lenient_acc": sum(lenient_scores) / n,
         "pass_at_k_strict": sum(pass_strict_scores) / n,
         "pass_at_k_lenient": sum(pass_lenient_scores) / n,
-        "xml_valid_rate": sum(xml_scores) / n,
+        "boxed_valid_rate": sum(boxed_scores) / n,
         "mean_gen_tokens": sum(token_counts) / max(len(token_counts), 1),
         "elapsed_sec": round(time.time() - t0, 2),
     }
@@ -453,7 +467,7 @@ def render_summary_markdown(output_dir: Path, benchmarks: Sequence[str] = SUPPOR
 
     headers = ["Run", "Mode"]
     for b in present_benchmarks:
-        headers.append(f"{b} (strict / lenient / xml)")
+        headers.append(f"{b} (strict / lenient / boxed)")
     headers.append("Mean Gen Tokens")
 
     lines = [
@@ -473,10 +487,11 @@ def render_summary_markdown(output_dir: Path, benchmarks: Sequence[str] = SUPPOR
             if b in b_map:
                 m = b_map[b]
                 k_tag = f" @{m['n_samples']}" if m.get("n_samples", 1) > 1 else ""
+                boxed_rate = m.get("boxed_valid_rate", m.get("xml_valid_rate", 0.0))
                 cell = (
                     f"{100.0 * m['strict_acc']:.1f}% / "
                     f"{100.0 * m['lenient_acc']:.1f}% / "
-                    f"{100.0 * m['xml_valid_rate']:.1f}%{k_tag}"
+                    f"{100.0 * boxed_rate:.1f}%{k_tag}"
                 )
                 row_cells.append(cell)
                 tok_vals.append(float(m.get("mean_gen_tokens", 0.0)))
@@ -619,7 +634,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"[eval:{run_name}] {bench}: "
             f"strict={100*summary['strict_acc']:.1f}% "
             f"lenient={100*summary['lenient_acc']:.1f}% "
-            f"xml={100*summary['xml_valid_rate']:.1f}% "
+            f"boxed={100*summary['boxed_valid_rate']:.1f}% "
             f"mean_tok={summary['mean_gen_tokens']:.1f} ({summary['elapsed_sec']}s)",
             flush=True,
         )
