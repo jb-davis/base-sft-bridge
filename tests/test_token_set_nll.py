@@ -21,6 +21,7 @@ from scripts.cache_sets import (
 )
 from scripts.train import (
     collate_cached_batch,
+    main as train_main,
     parse_args as train_parse_args,
     prepare_training_records,
     train_loop,
@@ -1091,6 +1092,37 @@ def test_train_set_nll_and_baselines_from_cache_sets_pt(tmp_path: Path):
     assert parsed.tau_rel == pytest.approx(0.2)
     assert parsed.k_max == 6
 
+    # Verify chunked prepare_training_records matches single-shot bit-for-bit
+    # (including injected duplicate alt_ids across chunk boundaries).
+    dup_records = []
+    for rec in records:
+        fs_ov = {k: v.clone() for k, v in rec["fs_overlap"].items()}
+        fs_ov["alt_ids"][0, 1] = fs_ov["alt_ids"][0, 0]  # inject duplicate alt
+        fs_ov["alt_scores"][0, 1] = fs_ov["alt_scores"][0, 0]
+        dup_records.append({**rec, "fs_overlap": fs_ov})
+
+    prep_single, diag_single = prepare_training_records(
+        dup_records,
+        mode="set_nll",
+        set_source="fs_overlap",
+        tau_abs=0.002,
+        tau_rel=0.25,
+        k_max=8,
+        chunk_size=100,
+    )
+    prep_chunked, diag_chunked = prepare_training_records(
+        dup_records,
+        mode="set_nll",
+        set_source="fs_overlap",
+        tau_abs=0.002,
+        tau_rel=0.25,
+        k_max=8,
+        chunk_size=3,
+    )
+    assert diag_chunked == diag_single
+    for a, b in zip(prep_single, prep_chunked):
+        assert torch.equal(a["target_s_ids"], b["target_s_ids"])
+
     # Verify variable-length collation aligns s_ids 1-to-1 with labels
     prep_sets, set_diag = prepare_training_records(
         records,
@@ -1111,16 +1143,20 @@ def test_train_set_nll_and_baselines_from_cache_sets_pt(tmp_path: Path):
     assert torch.equal(mb["s_ids"][:, :, 0][valid_mask].long(), mb["labels"][valid_mask])
     assert (mb["s_ids"][~valid_mask] == -1).all()
 
-    # Smoke-train sft, dft, set_nll (all 3 sources), and norm_sft on variable-length
-    # micro_batch_size=2, grad_accum_steps=2 (global_batch_size=4 -> 2 optimizer steps).
+    # Smoke-train ALL 5 modes (sft, dft, dft_bridge, set_nll across 3 sources, norm_sft)
+    # on variable-length micro_batch_size=2, grad_accum_steps=2 (global_batch_size=4).
     runs = [
         ("sft", "fs_overlap"),
         ("dft", "fs_overlap"),
+        ("dft_bridge", "fs_overlap"),
         ("set_nll", "fs_blind"),
         ("set_nll", "fs_priv"),
         ("set_nll", "fs_overlap"),
         ("norm_sft", "fs_overlap"),
     ]
+    run_rows: dict[tuple[str, str], list[dict[str, float]]] = {}
+    run_models: dict[tuple[str, str], Qwen3ForCausalLM] = {}
+
     for mode, src in runs:
         model = _make_tiny_qwen3(seed=505)
         run_dir = tmp_path / f"run_{mode}_{src}"
@@ -1148,9 +1184,13 @@ def test_train_set_nll_and_baselines_from_cache_sets_pt(tmp_path: Path):
         assert len(telemetry) == 2
         assert (run_dir / "final").exists()
         metrics_file = run_dir / "metrics.jsonl"
-        assert metrics_file.exists()
+        legacy_file = run_dir / "train_metrics.jsonl"
+        assert metrics_file.exists() and legacy_file.exists()
+        assert metrics_file.read_text(encoding="utf-8") == legacy_file.read_text(encoding="utf-8")
         rows = [json.loads(line) for line in metrics_file.read_text(encoding="utf-8").splitlines()]
         assert len(rows) == 2
+        run_rows[(mode, src)] = rows
+        run_models[(mode, src)] = model
 
         for row in rows:
             assert math.isfinite(row["loss"]) and row["loss"] > 0.0
@@ -1178,6 +1218,59 @@ def test_train_set_nll_and_baselines_from_cache_sets_pt(tmp_path: Path):
             assert diag["set_source"] == src
             assert diag["k_max"] == 8
             assert diag["mean_set_size"] > 1.0
+
+    # Verify identical batch ordering & initial forward pass: step-1 nll_unweighted matches
+    # across ALL 5 modes on the exact same cache and seed.
+    sft_step1_nll = run_rows[("sft", "fs_overlap")][0]["nll_unweighted"]
+    for key, rows in run_rows.items():
+        assert rows[0]["nll_unweighted"] == pytest.approx(sft_step1_nll, rel=1e-5, abs=1e-6), key
+
+    # Verify dft_bridge uses q0_probs from cache_sets.py cleanly (weight strictly between dft & sft)
+    br_row0 = run_rows[("dft_bridge", "fs_overlap")][0]
+    dft_row0 = run_rows[("dft", "fs_overlap")][0]
+    assert 0.0 < br_row0["mean_q0"] < 1.0
+    assert dft_row0["mean_weight"] < br_row0["mean_weight"] < 1.0
+
+    # Verify step-1 set metrics match between set_nll and norm_sft on fs_overlap, while
+    # non-singleton updates cause strict parameter divergence across sft, set_nll, and norm_sft.
+    set_r0 = run_rows[("set_nll", "fs_overlap")][0]
+    norm_r0 = run_rows[("norm_sft", "fs_overlap")][0]
+    for metric_key in ("mean_M_t", "mean_p_ystar", "alt_mass_share", "mean_set_size"):
+        assert set_r0[metric_key] == pytest.approx(norm_r0[metric_key], rel=1e-5, abs=1e-6)
+
+    for pair_a, pair_b in (
+        (("set_nll", "fs_overlap"), ("norm_sft", "fs_overlap")),
+        (("set_nll", "fs_overlap"), ("sft", "fs_overlap")),
+        (("norm_sft", "fs_overlap"), ("sft", "fs_overlap")),
+    ):
+        st_a = run_models[pair_a].state_dict()
+        st_b = run_models[pair_b].state_dict()
+        assert any(
+            not torch.allclose(st_a[k], st_b[k], atol=1e-6, rtol=1e-5)
+            for k in st_a
+            if st_a[k].is_floating_point()
+        ), f"Expected non-singleton parameter divergence between {pair_a} and {pair_b}"
+
+    # Reusing a prior set_nll output_dir for sft must clean up stale set_diagnostics.json
+    reuse_dir = tmp_path / "run_set_nll_fs_overlap"
+    assert (reuse_dir / "set_diagnostics.json").exists()
+    train_loop(
+        model=_make_tiny_qwen3(seed=505),
+        records=records,
+        pad_token_id=tokenizer.pad_token_id,
+        mode="sft",
+        output_dir=reuse_dir,
+        lr=1e-3,
+        global_batch_size=4,
+        micro_batch_size=2,
+        epochs=1,
+        max_steps=1,
+        seed=42,
+        log_every=1,
+        device="cpu",
+        save_final=False,
+    )
+    assert not (reuse_dir / "set_diagnostics.json").exists()
 
     # Cache schema compatibility errors & backward compatibility
     legacy_q0_records = [
@@ -1279,3 +1372,259 @@ def test_singleton_training_equivalence_sft_set_nll_norm_sft(tmp_path: Path):
         assert torch.allclose(norm_state[name], sft_state[name], atol=1e-5, rtol=1e-5), (
             f"Parameter mismatch between norm_sft and sft for {name}"
         )
+
+
+def test_train_grad_accum_parity_bf16_main_and_validation_errors(tmp_path: Path, monkeypatch):
+    cache_path, tokenizer = _build_variable_length_set_cache_pt(tmp_path)
+    records = torch.load(cache_path, map_location="cpu", weights_only=False)["records"]
+
+    # 1. Exact token-weighted grad-accum parity: micro_batch_size=2 vs 4 (global_batch_size=4)
+    for mode in ("set_nll", "norm_sft"):
+        m_acc = _make_tiny_qwen3(seed=808)
+        m_full = _make_tiny_qwen3(seed=808)
+        rows_acc = train_loop(
+            model=m_acc,
+            records=records,
+            pad_token_id=tokenizer.pad_token_id,
+            mode=mode,
+            output_dir=tmp_path / f"ga_acc_{mode}",
+            lr=1e-3,
+            global_batch_size=4,
+            micro_batch_size=2,
+            epochs=1,
+            seed=42,
+            log_every=1,
+            gradient_checkpointing=False,
+            device="cpu",
+            save_final=False,
+            set_source="fs_overlap",
+            tau_abs=0.002,
+            tau_rel=0.25,
+            k_max=8,
+        )
+        rows_full = train_loop(
+            model=m_full,
+            records=records,
+            pad_token_id=tokenizer.pad_token_id,
+            mode=mode,
+            output_dir=tmp_path / f"ga_full_{mode}",
+            lr=1e-3,
+            global_batch_size=4,
+            micro_batch_size=4,
+            epochs=1,
+            seed=42,
+            log_every=1,
+            gradient_checkpointing=False,
+            device="cpu",
+            save_final=False,
+            set_source="fs_overlap",
+            tau_abs=0.002,
+            tau_rel=0.25,
+            k_max=8,
+        )
+        for r_a, r_f in zip(rows_acc, rows_full):
+            assert r_a["loss"] == pytest.approx(r_f["loss"], rel=1e-5, abs=1e-5)
+            assert r_a["nll_unweighted"] == pytest.approx(r_f["nll_unweighted"], rel=1e-5, abs=1e-5)
+            assert r_a["mean_M_t"] == pytest.approx(r_f["mean_M_t"], rel=1e-5, abs=1e-5)
+            assert r_a["grad_norm"] == pytest.approx(r_f["grad_norm"], rel=1e-4, abs=1e-5)
+        for k, v_a in m_acc.state_dict().items():
+            assert torch.allclose(v_a, m_full.state_dict()[k], atol=1e-5, rtol=1e-5), k
+
+    # 2. bfloat16 training step for set_nll and norm_sft
+    for mode in ("set_nll", "norm_sft"):
+        bf_model = _make_tiny_qwen3(seed=909).to(dtype=torch.bfloat16)
+        bf_init = {k: v.detach().clone() for k, v in bf_model.state_dict().items()}
+        bf_rows = train_loop(
+            model=bf_model,
+            records=records,
+            pad_token_id=tokenizer.pad_token_id,
+            mode=mode,
+            output_dir=tmp_path / f"bf16_{mode}",
+            lr=5e-3,
+            global_batch_size=4,
+            micro_batch_size=2,
+            epochs=1,
+            max_steps=1,
+            seed=42,
+            log_every=1,
+            gradient_checkpointing=True,
+            device="cpu",
+            save_final=False,
+            set_source="fs_overlap",
+            tau_abs=0.002,
+            tau_rel=0.25,
+            k_max=8,
+        )
+        assert len(bf_rows) == 1
+        assert math.isfinite(bf_rows[0]["loss"]) and bf_rows[0]["loss"] > 0.0
+        assert math.isfinite(bf_rows[0]["grad_norm"]) and bf_rows[0]["grad_norm"] > 0.0
+        assert all(
+            v.dtype == torch.bfloat16 and torch.isfinite(v).all()
+            for v in bf_model.state_dict().values()
+            if v.is_floating_point()
+        )
+        assert any(
+            not torch.equal(bf_model.state_dict()[k], bf_init[k])
+            for k in bf_init
+            if bf_init[k].is_floating_point()
+        )
+
+    # 3. End-to-end scripts.train.main() smoke test with train_config.json & set_diagnostics
+    import scripts.train as train_mod
+
+    monkeypatch.setattr(
+        train_mod.AutoTokenizer,
+        "from_pretrained",
+        staticmethod(lambda *a, **kw: tokenizer),
+    )
+    monkeypatch.setattr(
+        train_mod.AutoModelForCausalLM,
+        "from_pretrained",
+        staticmethod(lambda *a, **kw: _make_tiny_qwen3(seed=606)),
+    )
+    main_out = tmp_path / "main_set_nll"
+    train_main(
+        [
+            "--model_id",
+            "tiny-mock",
+            "--cache_path",
+            str(cache_path),
+            "--mode",
+            "set_nll",
+            "--output_dir",
+            str(main_out),
+            "--set_source",
+            "fs_overlap",
+            "--tau_abs",
+            "0.002",
+            "--tau_rel",
+            "0.25",
+            "--k_max",
+            "8",
+            "--global_batch_size",
+            "4",
+            "--micro_batch_size",
+            "2",
+            "--epochs",
+            "1",
+            "--max_steps",
+            "1",
+            "--log_every",
+            "1",
+            "--device",
+            "cpu",
+            "--dtype",
+            "float32",
+        ]
+    )
+    cfg = json.loads((main_out / "train_config.json").read_text(encoding="utf-8"))
+    diag = json.loads((main_out / "set_diagnostics.json").read_text(encoding="utf-8"))
+    assert cfg["set_diagnostics"] == diag
+    assert diag["set_source"] == "fs_overlap" and diag["k_max"] == 8
+    assert (main_out / "final").exists()
+    assert (main_out / "metrics.jsonl").read_text(encoding="utf-8") == (
+        main_out / "train_metrics.jsonl"
+    ).read_text(encoding="utf-8")
+
+    # 4. Compensating alt_scores corruption ((6,7) + (4,7)) must raise indexed ValueError
+    r0 = {
+        "prompt_zs_ids": torch.tensor([2, 10], dtype=torch.int32),
+        "target_ids": torch.tensor([11, 12, 13, 14, 15], dtype=torch.int32),
+        "fs_overlap": {
+            "alt_ids": torch.ones((5, 7), dtype=torch.int32),
+            "alt_scores": torch.full((6, 7), 0.1, dtype=torch.float16),
+            "max_score": torch.full((5,), 0.5, dtype=torch.float16),
+        },
+    }
+    r1 = {
+        "prompt_zs_ids": torch.tensor([2, 10], dtype=torch.int32),
+        "target_ids": torch.tensor([11, 12, 13, 14, 15], dtype=torch.int32),
+        "fs_overlap": {
+            "alt_ids": torch.ones((5, 7), dtype=torch.int32),
+            "alt_scores": torch.full((4, 7), 0.1, dtype=torch.float16),
+            "max_score": torch.full((5,), 0.5, dtype=torch.float16),
+        },
+    }
+    with pytest.raises(ValueError, match="Record 0.*alt_scores"):
+        prepare_training_records([r0, r1], mode="set_nll", set_source="fs_overlap")
+
+    # 5. Empty prompt_zs_ids, pre-materialized k_max mismatch/heterogeneous/empty, mixed schema
+    empty_prompt_rec = {
+        "prompt_zs_ids": torch.empty((0,), dtype=torch.int32),
+        "target_ids": torch.tensor([11, 12], dtype=torch.int32),
+        "q0_probs": torch.tensor([0.5, 0.5], dtype=torch.float16),
+    }
+    with pytest.raises(ValueError, match="prompt_zs_ids"):
+        prepare_training_records([empty_prompt_rec], mode="sft")
+    with pytest.raises(ValueError, match="prompt_zs_ids"):
+        collate_cached_batch([empty_prompt_rec], pad_token_id=0)
+    with pytest.raises(ValueError, match="at least one record"):
+        collate_cached_batch([], pad_token_id=0)
+
+    prep8, _ = prepare_training_records(records[:2], mode="set_nll", k_max=8)
+    # Valid round-trip with matching k_max=8 works; mismatched k_max=4 raises ValueError
+    prep8_rt, diag8_rt = prepare_training_records(prep8, mode="set_nll", k_max=8)
+    assert len(prep8_rt) == 2 and diag8_rt is not None and diag8_rt["k_max"] == 8
+    with pytest.raises(ValueError, match="k_max=4"):
+        prepare_training_records(prep8, mode="set_nll", k_max=4)
+
+    bad_pre_zero = [{**prep8[0], "target_s_ids": torch.empty((prep8[0]["target_ids"].numel(), 0), dtype=torch.int32)}]
+    with pytest.raises(ValueError, match="width >= 1"):
+        prepare_training_records(bad_pre_zero, mode="set_nll", k_max=8)
+
+    bad_pre_none = [{**prep8[0], "target_s_ids": None}]
+    with pytest.raises(ValueError, match="target_s_ids"):
+        prepare_training_records(bad_pre_none, mode="set_nll", k_max=8)
+
+    # Mixed q0_probs in prepare_training_records(mode="sft") drops q0_probs uniformly
+    mixed_q0 = [
+        {"prompt_zs_ids": records[0]["prompt_zs_ids"], "target_ids": records[0]["target_ids"], "q0_probs": records[0]["q0_probs"]},
+        {"prompt_zs_ids": records[1]["prompt_zs_ids"], "target_ids": records[1]["target_ids"]},
+    ]
+    prep_mixed, _ = prepare_training_records(mixed_q0, mode="sft")
+    assert all("q0_probs" not in r for r in prep_mixed)
+    with pytest.raises(ValueError, match="Mixed batch schema"):
+        collate_cached_batch(mixed_q0, pad_token_id=0)
+
+    mixed_sets = [
+        prep8[0],
+        {"prompt_zs_ids": records[1]["prompt_zs_ids"], "target_ids": records[1]["target_ids"]},
+    ]
+    with pytest.raises(ValueError, match="Mixed batch schema"):
+        collate_cached_batch(mixed_sets, pad_token_id=0)
+
+    # 6. Zero-token global step logs tokens=0 and leaves weights untouched
+    zero_tok_recs = [
+        {
+            "prompt_zs_ids": torch.tensor([2, 10, 11], dtype=torch.int32),
+            "target_ids": torch.empty((0,), dtype=torch.int32),
+            "fs_overlap": {
+                "alt_ids": torch.empty((0, 7), dtype=torch.int32),
+                "alt_scores": torch.empty((0, 7), dtype=torch.float16),
+                "max_score": torch.empty((0,), dtype=torch.float16),
+            },
+        }
+        for _ in range(4)
+    ]
+    z_model = _make_tiny_qwen3(seed=111)
+    z_init = {k: v.detach().clone() for k, v in z_model.state_dict().items()}
+    z_rows = train_loop(
+        model=z_model,
+        records=zero_tok_recs,
+        pad_token_id=tokenizer.pad_token_id,
+        mode="set_nll",
+        output_dir=tmp_path / "zero_tok",
+        lr=1e-3,
+        global_batch_size=4,
+        micro_batch_size=2,
+        epochs=1,
+        seed=42,
+        log_every=1,
+        device="cpu",
+        save_final=False,
+    )
+    assert len(z_rows) == 1
+    assert z_rows[0]["tokens"] == 0
+    assert z_rows[0]["grad_norm"] == 0.0
+    for k, v in z_model.state_dict().items():
+        assert torch.equal(v, z_init[k])

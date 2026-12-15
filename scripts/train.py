@@ -32,6 +32,7 @@ from src.losses import (
 from src.sets import materialize_token_sets
 
 ALL_TRAIN_MODES: tuple[str, ...] = ("sft", "dft", "dft_bridge", "set_nll", "norm_sft")
+assert set(ALL_TRAIN_MODES) == (VALID_LOSS_MODES | VALID_SET_LOSS_MODES)
 SET_SOURCES: tuple[str, ...] = ("fs_blind", "fs_priv", "fs_overlap")
 
 DTYPE_MAP = {
@@ -58,6 +59,27 @@ def resolve_dtype(dtype_name: str, device: torch.device) -> torch.dtype:
     return dtype
 
 
+def _validate_base_record_tensors(rec: Mapping[str, Any], idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate required 1D ``prompt_zs_ids`` (non-empty) and ``target_ids`` tensors."""
+    if "prompt_zs_ids" not in rec or "target_ids" not in rec:
+        raise ValueError(
+            f"Record {idx} is missing required 'prompt_zs_ids' or 'target_ids'."
+        )
+    p_ids = rec["prompt_zs_ids"]
+    t_ids = rec["target_ids"]
+    if not isinstance(p_ids, torch.Tensor) or p_ids.ndim != 1 or p_ids.numel() < 1:
+        raise ValueError(
+            f"Record {idx} prompt_zs_ids must be a non-empty 1D tensor, "
+            f"got {type(p_ids).__name__} with shape {getattr(p_ids, 'shape', None)}."
+        )
+    if not isinstance(t_ids, torch.Tensor) or t_ids.ndim != 1:
+        raise ValueError(
+            f"Record {idx} target_ids must be a 1D tensor, "
+            f"got {type(t_ids).__name__} with shape {getattr(t_ids, 'shape', None)}."
+        )
+    return p_ids, t_ids
+
+
 def prepare_training_records(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -66,16 +88,19 @@ def prepare_training_records(
     tau_abs: float = 0.05,
     tau_rel: float = 0.25,
     k_max: int = 8,
+    chunk_size: int = 512,
 ) -> tuple[list[dict[str, torch.Tensor]], dict[str, Any] | None]:
     """Validate cache schema for ``mode`` and materialize per-example ``target_s_ids`` once.
 
     Supports both ``scripts/cache_sets.py`` and legacy ``scripts/cache_q0.py`` caches:
     - ``set_nll`` / ``norm_sft``: requires ``set_source`` candidate dicts (or pre-materialized
-      ``target_s_ids``), materializes ``[T_target, k_max]`` ``int32`` sets once, and returns
-      global set diagnostics (``set_source``, ``tau_abs``, ``tau_rel``, ``k_max``,
+      ``target_s_ids`` matching ``k_max``), materializes ``[T_target, k_max]`` ``int32`` sets
+      in bounded chunks (``chunk_size`` records at a time) to keep peak CPU RAM low, and
+      returns global set diagnostics (``set_source``, ``tau_abs``, ``tau_rel``, ``k_max``,
       ``mean_set_size``, ``singleton_frac``).
     - ``dft_bridge``: requires ``q0_probs`` on every record.
-    - ``sft`` / ``dft``: accepts either cache format (preserving ``q0_probs`` when present).
+    - ``sft`` / ``dft``: accepts either cache format (preserving ``q0_probs`` when present
+      uniformly on all records).
     """
     if mode not in ALL_TRAIN_MODES:
         raise ValueError(f"Unsupported mode {mode!r}; choose from {list(ALL_TRAIN_MODES)}.")
@@ -87,6 +112,8 @@ def prepare_training_records(
             )
         if k_max < 1:
             raise ValueError(f"k_max must be >= 1, got {k_max}.")
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}.")
 
         if not records:
             return [], {
@@ -99,19 +126,39 @@ def prepare_training_records(
                 "total_target_tokens": 0,
             }
 
-        # Check if records already carry pre-materialized target_s_ids.
-        if all("target_s_ids" in rec for rec in records):
+        has_any_pre = any("target_s_ids" in rec for rec in records)
+        has_all_raw = all(
+            set_source in rec and isinstance(rec[set_source], Mapping) for rec in records
+        )
+
+        # Use pre-materialized target_s_ids only when raw source dicts are absent and
+        # all records supply valid target_s_ids matching k_max.
+        if has_any_pre and not has_all_raw:
             prepared_pre: list[dict[str, torch.Tensor]] = []
             total_tokens = 0
             total_size = 0
             total_singletons = 0
             for idx, rec in enumerate(records):
-                t_ids = rec["target_ids"]
-                s_ids = rec["target_s_ids"].to(dtype=torch.int32)
+                p_ids, t_ids = _validate_base_record_tensors(rec, idx)
+                s_raw = rec.get("target_s_ids")
+                if not isinstance(s_raw, torch.Tensor):
+                    raise ValueError(
+                        f"Record {idx} is missing a valid Tensor for 'target_s_ids'."
+                    )
+                s_ids = s_raw.to(dtype=torch.int32)
                 if s_ids.ndim != 2 or s_ids.shape[0] != t_ids.numel():
                     raise ValueError(
                         f"Record {idx} target_s_ids shape {tuple(s_ids.shape)} does not match "
                         f"target_ids length {t_ids.numel()}."
+                    )
+                if s_ids.shape[1] < 1:
+                    raise ValueError(
+                        f"Record {idx} target_s_ids must have width >= 1, got {s_ids.shape[1]}."
+                    )
+                if s_ids.shape[1] != k_max:
+                    raise ValueError(
+                        f"Record {idx} pre-materialized target_s_ids width {s_ids.shape[1]} "
+                        f"does not match requested k_max={k_max}."
                     )
                 sizes = (s_ids >= 0).sum(dim=-1)
                 total_tokens += int(sizes.numel())
@@ -119,7 +166,7 @@ def prepare_training_records(
                 total_singletons += int((sizes == 1).sum().item())
                 prepared_pre.append(
                     {
-                        "prompt_zs_ids": rec["prompt_zs_ids"],
+                        "prompt_zs_ids": p_ids,
                         "target_ids": t_ids,
                         "target_s_ids": s_ids,
                     }
@@ -129,89 +176,125 @@ def prepare_training_records(
                 "set_source": set_source,
                 "tau_abs": float(tau_abs),
                 "tau_rel": float(tau_rel),
-                "k_max": int(prepared_pre[0]["target_s_ids"].shape[-1]),
+                "k_max": int(k_max),
                 "mean_set_size": float(total_size) / float(denom),
                 "singleton_frac": float(total_singletons) / float(denom),
                 "total_target_tokens": total_tokens,
             }
 
-        target_list: list[torch.Tensor] = []
-        alt_ids_list: list[torch.Tensor] = []
-        alt_scores_list: list[torch.Tensor] = []
-        max_score_list: list[torch.Tensor] = []
-        lengths: list[int] = []
+        # Validate every record's raw source schema and materialize in bounded chunks
+        # so transient scratch stays small (~100 MB instead of multi-GB at 20k records).
+        prepared_set: list[dict[str, torch.Tensor]] = []
+        total_tokens = 0
+        total_size = 0
+        total_singletons = 0
+        expected_k_alt: int | None = None
 
-        for idx, rec in enumerate(records):
-            if "prompt_zs_ids" not in rec or "target_ids" not in rec:
-                raise ValueError(
-                    f"Record {idx} is missing required 'prompt_zs_ids' or 'target_ids'."
-                )
-            if set_source not in rec or not isinstance(rec[set_source], Mapping):
-                raise ValueError(
-                    f"Mode {mode!r} requires candidate sets for source {set_source!r}, "
-                    f"but record {idx} is missing {set_source!r} "
-                    f"(did you pass a cache_q0.py file instead of a cache_sets.py file?)."
-                )
-            src_block = rec[set_source]
-            for req_key in ("alt_ids", "alt_scores", "max_score"):
-                if req_key not in src_block:
+        for start in range(0, len(records), chunk_size):
+            chunk = records[start : start + chunk_size]
+            chunk_p_ids: list[torch.Tensor] = []
+            chunk_t_ids: list[torch.Tensor] = []
+            chunk_alt_ids: list[torch.Tensor] = []
+            chunk_alt_scores: list[torch.Tensor] = []
+            chunk_max_score: list[torch.Tensor] = []
+            chunk_lengths: list[int] = []
+
+            for offset, rec in enumerate(chunk):
+                idx = start + offset
+                p_ids, t_ids = _validate_base_record_tensors(rec, idx)
+                if set_source not in rec or not isinstance(rec[set_source], Mapping):
                     raise ValueError(
-                        f"Record {idx}[{set_source!r}] is missing required tensor {req_key!r}."
+                        f"Mode {mode!r} requires candidate sets for source {set_source!r}, "
+                        f"but record {idx} is missing {set_source!r} "
+                        f"(did you pass a cache_q0.py file instead of a cache_sets.py file?)."
+                    )
+                src_block = rec[set_source]
+                for req_key in ("alt_ids", "alt_scores", "max_score"):
+                    if req_key not in src_block or not isinstance(src_block[req_key], torch.Tensor):
+                        raise ValueError(
+                            f"Record {idx}[{set_source!r}] is missing required tensor {req_key!r}."
+                        )
+
+                t_len = int(t_ids.numel())
+                alt_ids = src_block["alt_ids"]
+                alt_scores = src_block["alt_scores"]
+                max_score = src_block["max_score"]
+
+                if alt_ids.ndim != 2 or alt_ids.shape[0] != t_len:
+                    raise ValueError(
+                        f"Record {idx}[{set_source!r}]['alt_ids'] shape {tuple(alt_ids.shape)} "
+                        f"does not match target_ids length {t_len}."
+                    )
+                if alt_scores.shape != alt_ids.shape:
+                    raise ValueError(
+                        f"Record {idx}[{set_source!r}]['alt_scores'] shape "
+                        f"{tuple(alt_scores.shape)} does not match alt_ids shape "
+                        f"{tuple(alt_ids.shape)}."
+                    )
+                if max_score.ndim != 1 or max_score.numel() != t_len:
+                    raise ValueError(
+                        f"Record {idx}[{set_source!r}]['max_score'] shape "
+                        f"{tuple(max_score.shape)} does not match target_ids length {t_len}."
+                    )
+                cur_k_alt = int(alt_ids.shape[1])
+                if expected_k_alt is None:
+                    expected_k_alt = cur_k_alt
+                elif cur_k_alt != expected_k_alt:
+                    raise ValueError(
+                        f"Record {idx}[{set_source!r}] k_alt={cur_k_alt} does not match "
+                        f"earlier k_alt={expected_k_alt}."
                     )
 
-            t_ids = rec["target_ids"]
-            t_len = int(t_ids.numel())
-            if src_block["alt_ids"].shape[0] != t_len or src_block["max_score"].numel() != t_len:
-                raise ValueError(
-                    f"Record {idx}[{set_source!r}] length mismatch against target_ids ({t_len})."
-                )
-            target_list.append(t_ids)
-            alt_ids_list.append(src_block["alt_ids"])
-            alt_scores_list.append(src_block["alt_scores"])
-            max_score_list.append(src_block["max_score"])
-            lengths.append(t_len)
+                chunk_p_ids.append(p_ids)
+                chunk_t_ids.append(t_ids)
+                chunk_alt_ids.append(alt_ids)
+                chunk_alt_scores.append(alt_scores)
+                chunk_max_score.append(max_score)
+                chunk_lengths.append(t_len)
 
-        all_s_ids = materialize_token_sets(
-            target_ids=torch.cat(target_list, dim=0),
-            alt_ids=torch.cat(alt_ids_list, dim=0),
-            alt_scores=torch.cat(alt_scores_list, dim=0),
-            max_score=torch.cat(max_score_list, dim=0),
-            tau_abs=tau_abs,
-            tau_rel=tau_rel,
-            k_max=k_max,
-        )
-        sizes = (all_s_ids >= 0).sum(dim=-1)
-        total_tokens = int(sizes.numel())
+            chunk_s_ids = materialize_token_sets(
+                target_ids=torch.cat(chunk_t_ids, dim=0),
+                alt_ids=torch.cat(chunk_alt_ids, dim=0),
+                alt_scores=torch.cat(chunk_alt_scores, dim=0),
+                max_score=torch.cat(chunk_max_score, dim=0),
+                tau_abs=tau_abs,
+                tau_rel=tau_rel,
+                k_max=k_max,
+            )
+            sizes = (chunk_s_ids >= 0).sum(dim=-1)
+            total_tokens += int(sizes.numel())
+            total_size += int(sizes.sum().item())
+            total_singletons += int((sizes == 1).sum().item())
+
+            for p_ids, t_ids, s_ids_i in zip(
+                chunk_p_ids, chunk_t_ids, torch.split(chunk_s_ids, chunk_lengths, dim=0)
+            ):
+                prepared_set.append(
+                    {
+                        "prompt_zs_ids": p_ids,
+                        "target_ids": t_ids,
+                        "target_s_ids": s_ids_i.clone(),
+                    }
+                )
+            del chunk_s_ids, sizes
+
         denom = max(total_tokens, 1)
         set_diagnostics = {
             "set_source": set_source,
             "tau_abs": float(tau_abs),
             "tau_rel": float(tau_rel),
             "k_max": int(k_max),
-            "mean_set_size": float(sizes.sum().item()) / float(denom),
-            "singleton_frac": float((sizes == 1).sum().item()) / float(denom),
+            "mean_set_size": float(total_size) / float(denom),
+            "singleton_frac": float(total_singletons) / float(denom),
             "total_target_tokens": total_tokens,
         }
-
-        split_s_ids = torch.split(all_s_ids, lengths, dim=0)
-        prepared_set: list[dict[str, torch.Tensor]] = []
-        for rec, s_ids_i in zip(records, split_s_ids):
-            prepared_set.append(
-                {
-                    "prompt_zs_ids": rec["prompt_zs_ids"],
-                    "target_ids": rec["target_ids"],
-                    "target_s_ids": s_ids_i.contiguous(),
-                }
-            )
         return prepared_set, set_diagnostics
 
     # Weighted SFT / DFT / DFT-Bridge modes
+    all_have_q0 = bool(records) and all(rec.get("q0_probs") is not None for rec in records)
     prepared_weighted: list[dict[str, torch.Tensor]] = []
     for idx, rec in enumerate(records):
-        if "prompt_zs_ids" not in rec or "target_ids" not in rec:
-            raise ValueError(
-                f"Record {idx} is missing required 'prompt_zs_ids' or 'target_ids'."
-            )
+        p_ids, t_ids = _validate_base_record_tensors(rec, idx)
         q0 = rec.get("q0_probs")
         if mode == "dft_bridge" and q0 is None:
             raise ValueError(
@@ -219,10 +302,15 @@ def prepare_training_records(
                 f"but record {idx} is missing 'q0_probs'."
             )
         item: dict[str, torch.Tensor] = {
-            "prompt_zs_ids": rec["prompt_zs_ids"],
-            "target_ids": rec["target_ids"],
+            "prompt_zs_ids": p_ids,
+            "target_ids": t_ids,
         }
-        if q0 is not None:
+        if all_have_q0 and q0 is not None:
+            if not isinstance(q0, torch.Tensor) or q0.ndim != 1 or q0.numel() != t_ids.numel():
+                raise ValueError(
+                    f"Record {idx} q0_probs shape {getattr(q0, 'shape', None)} does not match "
+                    f"target_ids length {t_ids.numel()}."
+                )
             item["q0_probs"] = q0
         prepared_weighted.append(item)
 
@@ -242,35 +330,47 @@ def collate_cached_batch(
       prompt and right-padding positions).
     """
     batch_size = len(records)
-    has_q0 = all(rec.get("q0_probs") is not None for rec in records)
-    has_sets = all(rec.get("target_s_ids") is not None for rec in records)
+    if batch_size == 0:
+        raise ValueError("collate_cached_batch requires at least one record.")
 
-    seqs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, int]] = []
+    q0_flags = [rec.get("q0_probs") is not None for rec in records]
+    set_flags = [rec.get("target_s_ids") is not None for rec in records]
+    if any(q0_flags) and not all(q0_flags):
+        raise ValueError(
+            "Mixed batch schema: some records include 'q0_probs' while others omit it."
+        )
+    if any(set_flags) and not all(set_flags):
+        raise ValueError(
+            "Mixed batch schema: some records include 'target_s_ids' while others omit it."
+        )
+    has_q0 = all(q0_flags)
+    has_sets = all(set_flags)
+
+    parsed: list[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, int, int]
+    ] = []
     max_len = 0
     k_max: int | None = None
 
-    for rec in records:
-        prompt_ids = rec["prompt_zs_ids"].to(dtype=torch.long)
-        target_ids = rec["target_ids"].to(dtype=torch.long)
+    for idx, rec in enumerate(records):
+        prompt_ids, target_ids = _validate_base_record_tensors(rec, idx)
+        prompt_ids = prompt_ids.to(dtype=torch.long)
+        target_ids = target_ids.to(dtype=torch.long)
         p_len = int(prompt_ids.numel())
         t_len = int(target_ids.numel())
 
-        q0_full: torch.Tensor | None = None
+        q0_target: torch.Tensor | None = None
         if has_q0:
             q0_target = rec["q0_probs"].to(dtype=torch.float32)
-            if t_len != q0_target.numel():
+            if q0_target.ndim != 1 or q0_target.numel() != t_len:
                 raise ValueError(
-                    f"Mismatched target_ids ({t_len}) and q0_probs ({q0_target.numel()})."
+                    f"Mismatched target_ids ({t_len}) and q0_probs shape {tuple(q0_target.shape)}."
                 )
-            q0_full = torch.cat(
-                [torch.zeros(p_len, dtype=torch.float32), q0_target],
-                dim=0,
-            )
 
         target_s_ids: torch.Tensor | None = None
         if has_sets:
             target_s_ids = rec["target_s_ids"].to(dtype=torch.int32)
-            if target_s_ids.ndim != 2 or target_s_ids.shape[0] != t_len:
+            if target_s_ids.ndim != 2 or target_s_ids.shape[0] != t_len or target_s_ids.shape[1] < 1:
                 raise ValueError(
                     f"Mismatched target_ids ({t_len}) and target_s_ids shape "
                     f"{tuple(target_s_ids.shape)}."
@@ -283,14 +383,10 @@ def collate_cached_batch(
                     f"Inconsistent k_max in batch: expected {k_max}, got {cur_k}."
                 )
 
-        input_ids = torch.cat([prompt_ids, target_ids], dim=0)
-        labels = torch.cat(
-            [torch.full((p_len,), -100, dtype=torch.long), target_ids],
-            dim=0,
-        )
-        seqs.append((input_ids, labels, q0_full, target_s_ids, p_len))
-        if input_ids.numel() > max_len:
-            max_len = input_ids.numel()
+        seq_len = p_len + t_len
+        parsed.append((prompt_ids, target_ids, q0_target, target_s_ids, p_len, seq_len))
+        if seq_len > max_len:
+            max_len = seq_len
 
     batch_input_ids = torch.full((batch_size, max_len), int(pad_token_id), dtype=torch.long)
     batch_attention_mask = torch.zeros((batch_size, max_len), dtype=torch.long)
@@ -302,13 +398,13 @@ def collate_cached_batch(
         else None
     )
 
-    for b, (inp, lab, q0, t_s_ids, p_len) in enumerate(seqs):
-        seq_len = int(inp.numel())
-        batch_input_ids[b, :seq_len] = inp
+    for b, (p_ids, t_ids, q0_t, t_s_ids, p_len, seq_len) in enumerate(parsed):
+        batch_input_ids[b, :p_len] = p_ids
+        batch_input_ids[b, p_len:seq_len] = t_ids
         batch_attention_mask[b, :seq_len] = 1
-        batch_labels[b, :seq_len] = lab
-        if batch_q0 is not None and q0 is not None:
-            batch_q0[b, :seq_len] = q0
+        batch_labels[b, p_len:seq_len] = t_ids
+        if batch_q0 is not None and q0_t is not None:
+            batch_q0[b, p_len:seq_len] = q0_t
         if batch_s_ids is not None and t_s_ids is not None:
             batch_s_ids[b, p_len:seq_len, :] = t_s_ids
 
@@ -382,6 +478,7 @@ def train_loop(
     tau_abs: float = 0.05,
     tau_rel: float = 0.25,
     k_max: int = 8,
+    _precomputed_set_diagnostics: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run deterministic full-parameter training over cached records."""
     if mode not in ALL_TRAIN_MODES:
@@ -402,14 +499,20 @@ def train_loop(
         )
 
     is_set_mode = mode in VALID_SET_LOSS_MODES
-    prepared_records, set_diagnostics = prepare_training_records(
-        records,
-        mode=mode,
-        set_source=set_source,
-        tau_abs=tau_abs,
-        tau_rel=tau_rel,
-        k_max=k_max,
-    )
+    if _precomputed_set_diagnostics is not None and is_set_mode:
+        prepared_records = list(records)
+        set_diagnostics: dict[str, Any] | None = dict(_precomputed_set_diagnostics)
+    elif _precomputed_set_diagnostics is not None and not is_set_mode:
+        raise ValueError("_precomputed_set_diagnostics is only valid for set loss modes.")
+    else:
+        prepared_records, set_diagnostics = prepare_training_records(
+            records,
+            mode=mode,
+            set_source=set_source,
+            tau_abs=tau_abs,
+            tau_rel=tau_rel,
+            k_max=k_max,
+        )
 
     if set_diagnostics is not None:
         print(
@@ -444,9 +547,12 @@ def train_loop(
     optimizer = build_optimizer(model, lr=lr, weight_decay=weight_decay)
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    set_diag_path = output_dir / "set_diagnostics.json"
     if set_diagnostics is not None:
-        with (output_dir / "set_diagnostics.json").open("w", encoding="utf-8") as fh:
+        with set_diag_path.open("w", encoding="utf-8") as fh:
             json.dump(set_diagnostics, fh, indent=2)
+    elif set_diag_path.exists():
+        set_diag_path.unlink()
 
     metrics_path = output_dir / "metrics.jsonl"
     legacy_metrics_path = output_dir / "train_metrics.jsonl"
@@ -490,10 +596,12 @@ def train_loop(
                 micro_batches.append(mb)
                 micro_token_counts.append(n_tok)
 
-            step_total_tokens = max(sum(micro_token_counts), 1)
+            raw_step_tokens = sum(micro_token_counts)
+            step_total_tokens = max(raw_step_tokens, 1)
             optimizer.zero_grad(set_to_none=True)
 
-            agg_loss = 0.0
+            # Accumulate loss on-device to avoid a backward-draining CUDA sync per micro-batch.
+            agg_loss_t = torch.zeros((), dtype=torch.float32, device=device)
             if is_set_mode:
                 agg_metrics = {
                     "nll_unweighted": 0.0,
@@ -538,6 +646,7 @@ def train_loop(
                         s_ids=s_ids,
                         mode=mode,
                     )
+                    del s_ids
                 else:
                     q0_tensor = mb["q0_probs"]
                     q0_probs = (
@@ -551,23 +660,30 @@ def train_loop(
                         q0_probs=q0_probs,
                         mode=mode,
                     )
+                    del q0_probs
 
                 token_weight = float(mb_tokens) / float(step_total_tokens)
+                agg_loss_t = agg_loss_t + mb_loss.detach().float() * token_weight
                 (mb_loss * token_weight).backward()
+                # Release full-vocab logits immediately before next forward / optimizer.step().
+                del outputs, mb_loss, input_ids, attention_mask, labels
 
-                agg_loss += float(mb_loss.detach().item()) * token_weight
                 for k in agg_metrics:
                     agg_metrics[k] += mb_metrics[k] * token_weight
 
-            grad_norm = float(
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm).item()
-            )
             lr_mult = cosine_lr_multiplier(global_step, total_steps, warmup_steps)
             current_lr = lr * lr_mult
             for group in optimizer.param_groups:
                 group["lr"] = current_lr
 
-            optimizer.step()
+            if raw_step_tokens > 0:
+                grad_norm = float(
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm).item()
+                )
+                optimizer.step()
+            else:
+                grad_norm = 0.0
+
             global_step += 1
             step_time = time.time() - step_start
 
@@ -577,6 +693,7 @@ def train_loop(
                 or (log_every > 0 and global_step % log_every == 0)
             )
             if should_log:
+                agg_loss = float(agg_loss_t.item())
                 row = {
                     "step": global_step,
                     "epoch": round(epoch + (step_idx + 1) / float(steps_per_epoch), 4),
@@ -585,7 +702,7 @@ def train_loop(
                     "loss": agg_loss,
                     **agg_metrics,
                     "grad_norm": grad_norm,
-                    "tokens": step_total_tokens,
+                    "tokens": raw_step_tokens,
                     "step_time_sec": round(step_time, 3),
                 }
                 telemetry_rows.append(row)
@@ -746,6 +863,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         tau_abs=args.tau_abs,
         tau_rel=args.tau_rel,
         k_max=args.k_max,
+        _precomputed_set_diagnostics=set_diagnostics,
     )
 
 
