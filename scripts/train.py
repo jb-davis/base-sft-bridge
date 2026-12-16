@@ -239,6 +239,13 @@ def prepare_training_records(
                 cur_k_alt = int(alt_ids.shape[1])
                 if expected_k_alt is None:
                     expected_k_alt = cur_k_alt
+                    if k_max > expected_k_alt + 1:
+                        raise ValueError(
+                            f"Requested k_max={k_max} exceeds cached candidate capacity "
+                            f"k_alt + 1 = {expected_k_alt + 1} (record {idx}[{set_source!r}] has "
+                            f"k_alt={expected_k_alt}). Re-run cache_sets.py with --k_alt >= {k_max - 1} "
+                            f"or reduce --k_max."
+                        )
                 elif cur_k_alt != expected_k_alt:
                     raise ValueError(
                         f"Record {idx}[{set_source!r}] k_alt={cur_k_alt} does not match "

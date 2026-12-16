@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -329,6 +331,32 @@ def render_comparison_markdown(payload: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a sibling temp file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def aggregate_experiment_runs(
     output_root: Path | str,
     *,
@@ -348,12 +376,9 @@ def aggregate_experiment_runs(
 
     md_path = Path(markdown_out) if markdown_out is not None else root_path / "comparison_summary.md"
     js_path = Path(json_out) if json_out is not None else root_path / "comparison_summary.json"
-    md_path.parent.mkdir(parents=True, exist_ok=True)
-    js_path.parent.mkdir(parents=True, exist_ok=True)
 
-    md_path.write_text(markdown, encoding="utf-8")
-    with js_path.open("w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2)
+    _atomic_write_text(md_path, markdown)
+    _atomic_write_text(js_path, json.dumps(payload, indent=2))
 
     return payload, markdown
 

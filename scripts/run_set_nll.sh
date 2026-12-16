@@ -11,10 +11,14 @@ set -euo pipefail
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 MODEL="${MODEL:-Qwen/Qwen3-4B-Base}"
+if [[ $# -ge 1 && -n "$1" ]]; then
+    MODEL="$1"
+fi
 MODEL_BASENAME="$(basename "${MODEL}")"
 
 MAX_TRAIN_SAMPLES="${MAX_TRAIN_SAMPLES:-100000}"
 MAX_TARGET_TOKENS="${MAX_TARGET_TOKENS:-1024}"
+K_ALT="${K_ALT:-31}"
 SEED="${SEED:-42}"
 
 OUTPUT_ROOT="${OUTPUT_ROOT:-outputs/set_nll_runs/${MODEL_BASENAME}}"
@@ -202,6 +206,7 @@ else
         --n_samples "${MAX_TRAIN_SAMPLES}" \
         --max_target_tokens "${MAX_TARGET_TOKENS}" \
         --batch_size "${CACHE_BATCH_SIZE}" \
+        --k_alt "${K_ALT}" \
         --tau_abs "${TAU_ABS}" \
         --tau_rel "${TAU_REL}" \
         --k_max "${K_MAX}" \

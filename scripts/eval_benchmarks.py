@@ -11,6 +11,7 @@ import os
 import random
 import re
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -782,8 +783,34 @@ def render_summary_markdown(output_dir: Path, benchmarks: Sequence[str] = SUPPOR
 
     markdown = "\n".join(lines) + "\n"
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "summary.md").write_text(markdown, encoding="utf-8")
+    _atomic_write_text(output_dir / "summary.md", markdown)
     return markdown
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a sibling temp file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def _sanitize_run_name(model_path: str, few_shot: bool) -> str:
@@ -993,8 +1020,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "seed": args.seed,
             "benchmarks": benchmark_summaries,
         }
-        with (run_dir / "summary.json").open("w", encoding="utf-8") as fh:
-            json.dump(run_payload, fh, indent=2)
+        _atomic_write_text(run_dir / "summary.json", json.dumps(run_payload, indent=2))
 
         md = render_summary_markdown(output_dir, benchmarks=benchmarks)
         print("\n" + md, flush=True)

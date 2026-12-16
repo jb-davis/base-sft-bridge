@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import torch
 
 from scripts import cache_sets, eval_benchmarks, summarize_runs, train
 
@@ -128,7 +129,7 @@ def test_container_and_slurm_contracts() -> None:
         "#SBATCH --job-name=token-set-nll",
         "#SBATCH --gpus=1",
         "#SBATCH --cpus-per-task=8",
-        "#SBATCH --mem=64G",
+        "#SBATCH --mem=96G",
         "#SBATCH --time=24:00:00",
         "#SBATCH --output=logs/%x_%j.out",
         "#SBATCH --error=logs/%x_%j.err",
@@ -152,6 +153,9 @@ def test_container_and_slurm_contracts() -> None:
         "USE_CONTAINER",
         "--nv",
         "--bind",
+        "ARRAY_ARMS",
+        "SLURM_ARRAY_TASK_ID",
+        "scripts/run_arm.sh",
     ):
         assert required in sbatch, f"slurm_set_nll.sbatch missing {required!r}"
 
@@ -213,6 +217,7 @@ def test_run_set_nll_cli_flag_contract_static() -> None:
         "--batch_size": "4",
         "--tau_abs": "0.05",
         "--tau_rel": "0.25",
+        "--k_alt": "31",
         "--k_max": "8",
         "--seed": "42",
         "--lr": "2e-5",
@@ -242,6 +247,7 @@ def test_run_set_nll_cli_flag_contract_static() -> None:
 
     parsed_cache = cache_sets.parse_args(_build_argv(cache_flags))
     assert parsed_cache.n_samples == 200
+    assert parsed_cache.k_alt == 31
     assert parsed_cache.k_max == 8
 
     parsed_train = train.parse_args(_build_argv(train_flags))
@@ -277,6 +283,7 @@ def test_run_set_nll_cli_flag_contract_static() -> None:
         'MODEL="${MODEL:-Qwen/Qwen3-4B-Base}"',
         'MAX_TRAIN_SAMPLES="${MAX_TRAIN_SAMPLES:-100000}"',
         'MAX_TARGET_TOKENS="${MAX_TARGET_TOKENS:-1024}"',
+        'K_ALT="${K_ALT:-31}"',
         'SEED="${SEED:-42}"',
         'LR="${LR:-2e-5}"',
         'GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-64}"',
@@ -740,3 +747,117 @@ def test_cross_arm_comparison_summary_full_and_partial(tmp_path: Path) -> None:
     assert [a["arm"] for a in partial_json["arms"]] == ["dft", "set_nll_fs_priv"]
     assert "| dft | — | — | — | — | — | — | — |" in partial_md
     assert "| set_nll_fs_priv | 61.0% / 97.0% | — | — | — | 1.52 | 68.0% | 21.0% |" in partial_md
+
+    # Atomic summary writes must not leave stray temporary files behind.
+    assert not list(root.glob("*.tmp"))
+    assert not list(partial_root.glob("*.tmp"))
+
+
+def test_modular_run_cache_and_run_arm_cli_contracts() -> None:
+    """Validate CLI flag contracts and K_ALT=31 default for scripts/run_cache.sh and scripts/run_arm.sh."""
+    cache_sh = (REPO_ROOT / "scripts" / "run_cache.sh").read_text(encoding="utf-8")
+    arm_sh = (REPO_ROOT / "scripts" / "run_arm.sh").read_text(encoding="utf-8")
+
+    assert 'K_ALT="${K_ALT:-31}"' in cache_sh
+    assert "--k_alt" in cache_sh
+
+    # Extract flags from modular scripts (run_arm.sh builds train_cmd=(...) and eval_cmd=(...)).
+    def _extract_block_flags(text: str, marker: str, end_marker: str) -> list[str]:
+        joined = re.sub(r"\\\n\s*", " ", text)
+        start = joined.index(marker)
+        end = joined.index(end_marker, start)
+        return sorted(set(re.findall(r"(?<![A-Za-z0-9_-])--[a-z][a-z0-9_-]*", joined[start:end])))
+
+    cache_flags = _extract_script_module_flags(cache_sh, "scripts.cache_sets")
+    assert "--k_alt" in cache_flags
+    train_flags = _extract_block_flags(arm_sh, "train_cmd=(", '"${train_cmd[@]}"')
+    eval_flags = _extract_block_flags(arm_sh, "eval_cmd=(", '"${eval_cmd[@]}"')
+    summary_flags = _extract_script_module_flags(arm_sh, "scripts.summarize_runs")
+
+    sample_values: dict[str, str | None] = {
+        "--model_id": "meta-llama/Llama-3.2-3B",
+        "--model_path": "outputs/set_nll_runs/Llama-3.2-3B/sft/final",
+        "--output_path": "data_cache/sets_Llama-3.2-3B_n100000.pt",
+        "--output_dir": "outputs/set_nll_runs/Llama-3.2-3B/sft",
+        "--output_root": "outputs/set_nll_runs/Llama-3.2-3B",
+        "--eval_dir": "outputs/set_nll_runs/Llama-3.2-3B/eval",
+        "--cache_path": "data_cache/sets_Llama-3.2-3B_n100000.pt",
+        "--run_name": "set_nll_fs_overlap",
+        "--mode": "set_nll",
+        "--set_source": "fs_overlap",
+        "--n_samples": "100000",
+        "--max_target_tokens": "1024",
+        "--batch_size": "4",
+        "--k_alt": "31",
+        "--tau_abs": "0.05",
+        "--tau_rel": "0.25",
+        "--k_max": "16",
+        "--seed": "42",
+        "--lr": "2e-5",
+        "--global_batch_size": "64",
+        "--micro_batch_size": "4",
+        "--epochs": "2",
+        "--benchmarks": "math500,amc23,minervamath,mmlu_pro",
+        "--mmlu_limit": "500",
+        "--amc23_n_samples": "16",
+        "--temperature": "0.6",
+        "--few_shot": None,
+        "--use_vllm": None,
+        "--tensor_parallel_size": "1",
+        "--gpu_memory_utilization": "0.90",
+        "--max_model_len": "8192",
+    }
+
+    def _argv(flags: list[str]) -> list[str]:
+        out: list[str] = []
+        for f in flags:
+            assert f in sample_values, f"Unmapped flag {f}"
+            out.append(f)
+            if sample_values[f] is not None:
+                out.append(sample_values[f])
+        return out
+
+    assert cache_sets.parse_args(_argv(cache_flags)).k_alt == 31
+    assert train.parse_args(_argv(train_flags)).k_max == 16
+    assert eval_benchmarks.parse_args(_argv(eval_flags)).use_vllm is True
+    assert summarize_runs.parse_args(_argv(summary_flags)).output_root == "outputs/set_nll_runs/Llama-3.2-3B"
+
+
+def test_train_rejects_k_max_exceeding_cached_k_alt() -> None:
+    """train.prepare_training_records must reject k_max > cached_k_alt + 1 instead of silently padding."""
+    def _make_rec(k_alt: int) -> dict[str, Any]:
+        t_len = 4
+        alt_ids = torch.arange(10, 10 + k_alt, dtype=torch.int32).unsqueeze(0).expand(t_len, -1).clone()
+        alt_scores = torch.full((t_len, k_alt), 0.02, dtype=torch.float16)
+        max_score = torch.full((t_len,), 0.8, dtype=torch.float16)
+        return {
+            "prompt_zs_ids": torch.tensor([1, 2, 3], dtype=torch.long),
+            "target_ids": torch.tensor([4, 5, 6, 7], dtype=torch.long),
+            "fs_overlap": {
+                "alt_ids": alt_ids,
+                "alt_scores": alt_scores,
+                "max_score": max_score,
+            },
+        }
+
+    # k_alt=7 supports k_max <= 8, must reject k_max=9 or 16.
+    recs_k7 = [_make_rec(k_alt=7)]
+    prepared_ok, diag_ok = train.prepare_training_records(
+        recs_k7, mode="set_nll", set_source="fs_overlap", k_max=8
+    )
+    assert len(prepared_ok) == 1
+    assert prepared_ok[0]["target_s_ids"].shape == (4, 8)
+    assert diag_ok is not None and diag_ok["k_max"] == 8
+
+    with pytest.raises(ValueError, match="exceeds cached candidate capacity"):
+        train.prepare_training_records(
+            recs_k7, mode="set_nll", set_source="fs_overlap", k_max=16
+        )
+
+    # k_alt=31 supports sweeping k_max up to 32 from a single cache.
+    recs_k31 = [_make_rec(k_alt=31)]
+    prepared_32, diag_32 = train.prepare_training_records(
+        recs_k31, mode="set_nll", set_source="fs_overlap", k_max=32
+    )
+    assert prepared_32[0]["target_s_ids"].shape == (4, 32)
+    assert diag_32 is not None and diag_32["k_max"] == 32
