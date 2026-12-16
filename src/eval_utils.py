@@ -78,26 +78,34 @@ def verify_math_answer(
     gold: str,
     *,
     is_extracted_expr: bool = True,
+    gold_parsed: Sequence[Any] | None = None,
 ) -> bool:
     """Verify mathematical equivalence between ``prediction`` and ``gold`` via ``math_verify``."""
     if not prediction or not prediction.strip():
         return False
-    if not gold or not gold.strip():
+    if gold_parsed is None:
+        if not gold or not gold.strip():
+            return False
+        gold_parsed = _parse_math_expression(gold, is_extracted_expr=True)
+    if not gold_parsed:
         return False
 
-    gold_parsed = _parse_math_expression(gold, is_extracted_expr=True)
     pred_parsed = _parse_math_expression(prediction, is_extracted_expr=is_extracted_expr)
-    if not gold_parsed or not pred_parsed:
+    if not pred_parsed:
         return False
 
     _, verify_timeout = _math_verify_timeouts()
-    return bool(mv_verify(gold_parsed, pred_parsed, timeout_seconds=verify_timeout))
+    return bool(mv_verify(list(gold_parsed), pred_parsed, timeout_seconds=verify_timeout))
 
 
 def grade_math_response(
     response: str,
     gold: str,
     num_gen_tokens: int | None = None,
+    *,
+    gold_parsed: Sequence[Any] | None = None,
+    strict_cache: dict[str, bool] | None = None,
+    lenient_cache: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Grade a math response using ``extract_last_boxed`` + ``math_verify``.
 
@@ -105,23 +113,46 @@ def grade_math_response(
     - ``lenient_correct``: ``strict_correct`` if boxed, else fallback ``math_verify.parse``
       expression/number extraction over the full response.
     - ``boxed_valid``: whether a non-empty balanced ``\\boxed{...}`` / ``\\fbox{...}`` was found.
+
+    Optional ``gold_parsed``, ``strict_cache``, and ``lenient_cache`` allow per-item
+    memoization across multi-sample evaluations so repeated answers are parsed/verified once.
     """
     boxed_pred = extract_last_boxed(response)
     boxed_valid = boxed_pred is not None
-    strict_correct = bool(
-        boxed_valid and verify_math_answer(boxed_pred, gold, is_extracted_expr=True)
-    )
+    if boxed_valid:
+        assert boxed_pred is not None
+        if strict_cache is not None and boxed_pred in strict_cache:
+            strict_correct = strict_cache[boxed_pred]
+        else:
+            strict_correct = verify_math_answer(
+                boxed_pred,
+                gold,
+                is_extracted_expr=True,
+                gold_parsed=gold_parsed,
+            )
+            if strict_cache is not None:
+                strict_cache[boxed_pred] = strict_correct
+    else:
+        strict_correct = False
 
     if boxed_pred is not None:
         lenient_pred: str | None = boxed_pred
         lenient_correct = strict_correct
     else:
         lenient_pred = response.strip() or None
-        lenient_correct = (
-            verify_math_answer(lenient_pred, gold, is_extracted_expr=False)
-            if lenient_pred is not None
-            else False
-        )
+        if lenient_pred is None:
+            lenient_correct = False
+        elif lenient_cache is not None and lenient_pred in lenient_cache:
+            lenient_correct = lenient_cache[lenient_pred]
+        else:
+            lenient_correct = verify_math_answer(
+                lenient_pred,
+                gold,
+                is_extracted_expr=False,
+                gold_parsed=gold_parsed,
+            )
+            if lenient_cache is not None:
+                lenient_cache[lenient_pred] = lenient_correct
 
     return {
         "boxed_valid": boxed_valid,
@@ -132,6 +163,29 @@ def grade_math_response(
         "lenient_pred": lenient_pred,
         "num_gen_tokens": num_gen_tokens,
     }
+
+
+def grade_math_samples_for_item(
+    samples: Sequence[tuple[str, int | None]],
+    gold: str,
+) -> list[dict[str, Any]]:
+    """Grade all ``(response, num_gen_tokens)`` samples for one problem with per-item memoization."""
+    gold_parsed = _parse_math_expression(gold, is_extracted_expr=True) if gold and gold.strip() else []
+    strict_cache: dict[str, bool] = {}
+    lenient_cache: dict[str, bool] = {}
+    graded_list: list[dict[str, Any]] = []
+    for resp_text, n_tok in samples:
+        graded = grade_math_response(
+            resp_text,
+            gold,
+            num_gen_tokens=n_tok,
+            gold_parsed=gold_parsed,
+            strict_cache=strict_cache,
+            lenient_cache=lenient_cache,
+        )
+        graded["response"] = resp_text
+        graded_list.append(graded)
+    return graded_list
 
 
 def format_mmlu_pro_question(question: str, options: Sequence[str]) -> str:
@@ -232,14 +286,18 @@ def grade_mmlu_pro_response(
     }
 
 
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def estimate_pass_at_k(n: int, c: int, k: int) -> float:
     """Compute the unbiased Chen et al. (2021) ``pass@k`` estimator.
 
     Computes ``1 - C(n - c, k) / C(n, k)`` via a numerically stable iterative product
     that never overflows for large ``n``.
     """
-    if isinstance(n, bool) or isinstance(c, bool) or isinstance(k, bool):
-        raise ValueError("n, c, and k must be integers, not booleans.")
+    if not (_is_strict_int(n) and _is_strict_int(c) and _is_strict_int(k)):
+        raise ValueError("n, c, and k must be integers (not floats or booleans).")
     if n < 1:
         raise ValueError(f"n must be >= 1, got {n}.")
     if not (1 <= k <= n):
@@ -261,8 +319,8 @@ def estimate_pass_at_k(n: int, c: int, k: int) -> float:
 
 def pass_at_k_curve_ks(n_samples: int) -> list[int]:
     """Return sorted power-of-two ``k`` values ``<= n_samples`` plus ``n_samples`` itself."""
-    if isinstance(n_samples, bool) or n_samples < 1:
-        raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
+    if not _is_strict_int(n_samples) or n_samples < 1:
+        raise ValueError(f"n_samples must be an integer >= 1, got {n_samples!r}.")
     ks: list[int] = []
     k = 1
     while k <= n_samples:
@@ -281,11 +339,25 @@ def normalize_boxed_answer(boxed: str | None) -> str | None:
     return norm if norm else None
 
 
+def count_unique_boxed(samples: Sequence[Mapping[str, Any]]) -> int:
+    """Count distinct non-empty whitespace-normalized ``strict_pred`` answers across samples."""
+    return len(
+        {
+            norm
+            for g in samples
+            if (norm := normalize_boxed_answer(g.get("strict_pred"))) is not None
+        }
+    )
+
+
 def summarize_multisample_results(
     per_item_samples: Sequence[Sequence[Mapping[str, Any]]],
     n_samples: int,
 ) -> dict[str, Any]:
     """Aggregate single- or multi-sample graded completions across problems.
+
+    Requires every item to contain exactly ``n_samples`` graded completions so the
+    unbiased ``pass@k`` curve is strictly well-defined.
 
     Always computes ``acc`` / ``strict_acc`` (``avg@n``), ``lenient_acc``,
     ``boxed_valid_rate``, ``pass_at_k_strict``, ``pass_at_k_lenient``, and
@@ -293,11 +365,11 @@ def summarize_multisample_results(
     ``pass_at_k``, ``lenient_pass_at_k``, ``pass_at_k_curve`` (power-of-two
     points up to ``n_samples``), and ``mean_unique_boxed``.
     """
-    if isinstance(n_samples, bool) or n_samples < 1:
-        raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
+    if not _is_strict_int(n_samples) or n_samples < 1:
+        raise ValueError(f"n_samples must be an integer >= 1, got {n_samples!r}.")
 
     n_items = len(per_item_samples)
-    curve_ks = pass_at_k_curve_ks(n_samples)
+    curve_ks = pass_at_k_curve_ks(n_samples) if n_samples > 1 else []
 
     if n_items == 0:
         empty: dict[str, Any] = {
@@ -329,8 +401,10 @@ def summarize_multisample_results(
 
     for item_idx, samples in enumerate(per_item_samples):
         n_i = len(samples)
-        if n_i == 0:
-            raise ValueError(f"Item {item_idx} has 0 graded samples.")
+        if n_i != n_samples:
+            raise ValueError(
+                f"Item {item_idx} has {n_i} graded samples, expected n_samples={n_samples}."
+            )
         c_strict = sum(1 for g in samples if bool(g["strict_correct"]))
         c_lenient = sum(1 for g in samples if bool(g["lenient_correct"]))
         c_boxed = sum(1 for g in samples if bool(g["boxed_valid"]))
@@ -339,19 +413,18 @@ def summarize_multisample_results(
         lenient_avgs.append(float(c_lenient) / float(n_i))
         boxed_avgs.append(float(c_boxed) / float(n_i))
 
-        k_eff = min(n_samples, n_i)
-        strict_pass_n.append(estimate_pass_at_k(n_i, c_strict, k_eff))
-        lenient_pass_n.append(estimate_pass_at_k(n_i, c_lenient, k_eff))
+        p_strict_n = estimate_pass_at_k(n_i, c_strict, n_samples)
+        p_lenient_n = estimate_pass_at_k(n_i, c_lenient, n_samples)
+        strict_pass_n.append(p_strict_n)
+        lenient_pass_n.append(p_lenient_n)
 
-        for k in curve_ks:
-            curve_accum[k] += estimate_pass_at_k(n_i, c_strict, min(k, n_i))
-
-        unique_answers = {
-            norm
-            for g in samples
-            if (norm := normalize_boxed_answer(g.get("strict_pred"))) is not None
-        }
-        unique_boxed_counts.append(float(len(unique_answers)))
+        if n_samples > 1:
+            for k in curve_ks:
+                if k == n_samples:
+                    curve_accum[k] += p_strict_n
+                else:
+                    curve_accum[k] += estimate_pass_at_k(n_i, c_strict, k)
+            unique_boxed_counts.append(float(count_unique_boxed(samples)))
 
         for g in samples:
             if g.get("num_gen_tokens") is not None:
