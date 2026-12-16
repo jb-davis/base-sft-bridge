@@ -1,0 +1,69 @@
+# Slurm-safe Apptainer definition for base-sft-bridge (Token Set-NLL).
+# Default base image: vllm/vllm-openai:v0.32.0 (CUDA 12.9).
+# For newer cluster GPU drivers, swap From to:
+#   - vllm/vllm-openai:v0.34.0 (CUDA 13.0)
+#   - vllm/vllm-openai:v0.35.0 (CUDA 13.2)
+#
+# Recommended build on a Slurm cluster (set scratch dirs so /tmp does not overflow):
+#   export APPTAINER_TMPDIR=/scratch/$USER/apptainer_tmp
+#   export APPTAINER_CACHEDIR=/scratch/$USER/apptainer_cache
+#   mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR"
+#   apptainer build --fakeroot base_sft_bridge.sif containers/Apptainer.def
+
+Bootstrap: docker
+From: vllm/vllm-openai:v0.32.0
+
+%environment
+    export PYTHONNOUSERSITE=1
+    export TOKENIZERS_PARALLELISM=false
+    export VLLM_WORKER_MULTIPROC_METHOD=spawn
+    export VLLM_NO_USAGE_STATS=1
+    export DO_NOT_TRACK=1
+
+%post
+    set -eux
+    export PYTHONNOUSERSITE=1
+
+    python3 - <<'PY' > /tmp/base_constraints.txt
+import importlib.metadata as md
+
+protected = (
+    "torch",
+    "torchvision",
+    "torchaudio",
+    "triton",
+    "vllm",
+    "transformers",
+    "huggingface-hub",
+)
+lines = []
+for pkg in protected:
+    try:
+        lines.append(f"{pkg}=={md.version(pkg)}")
+    except md.PackageNotFoundError:
+        pass
+if not lines:
+    raise RuntimeError("No protected base packages found in base image.")
+print("\n".join(lines))
+PY
+    cat /tmp/base_constraints.txt
+
+    if command -v uv >/dev/null 2>&1; then
+        uv pip install --system --no-cache -c /tmp/base_constraints.txt \
+            "math-verify==0.9.0" \
+            "datasets>=3.0.0" \
+            "accelerate>=1.2.0" \
+            "pytest>=8.0.0"
+    else
+        pip install --no-cache-dir -c /tmp/base_constraints.txt \
+            "math-verify==0.9.0" \
+            "datasets>=3.0.0" \
+            "accelerate>=1.2.0" \
+            "pytest>=8.0.0"
+    fi
+
+    rm -f /tmp/base_constraints.txt
+    python3 -c "import torch, vllm, datasets, accelerate, math_verify"
+
+%runscript
+    exec "$@"

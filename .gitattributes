@@ -1,1 +1,4 @@
 *.sh text eol=lf
+*.sbatch text eol=lf
+Apptainer.def text eol=lf
+Dockerfile text eol=lf
