@@ -232,6 +232,160 @@ def grade_mmlu_pro_response(
     }
 
 
+def estimate_pass_at_k(n: int, c: int, k: int) -> float:
+    """Compute the unbiased Chen et al. (2021) ``pass@k`` estimator.
+
+    Computes ``1 - C(n - c, k) / C(n, k)`` via a numerically stable iterative product
+    that never overflows for large ``n``.
+    """
+    if isinstance(n, bool) or isinstance(c, bool) or isinstance(k, bool):
+        raise ValueError("n, c, and k must be integers, not booleans.")
+    if n < 1:
+        raise ValueError(f"n must be >= 1, got {n}.")
+    if not (1 <= k <= n):
+        raise ValueError(f"k must satisfy 1 <= k <= n ({n}), got {k}.")
+    if not (0 <= c <= n):
+        raise ValueError(f"c must satisfy 0 <= c <= n ({n}), got {c}.")
+
+    if c == 0:
+        return 0.0
+    if n - c < k:
+        return 1.0
+
+    # 1 - prod_{i=0}^{k-1} (n - c - i) / (n - i)
+    fail_prob = 1.0
+    for i in range(k):
+        fail_prob *= float(n - c - i) / float(n - i)
+    return max(0.0, min(1.0, 1.0 - fail_prob))
+
+
+def pass_at_k_curve_ks(n_samples: int) -> list[int]:
+    """Return sorted power-of-two ``k`` values ``<= n_samples`` plus ``n_samples`` itself."""
+    if isinstance(n_samples, bool) or n_samples < 1:
+        raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
+    ks: list[int] = []
+    k = 1
+    while k <= n_samples:
+        ks.append(k)
+        k *= 2
+    if ks[-1] != n_samples:
+        ks.append(n_samples)
+    return ks
+
+
+def normalize_boxed_answer(boxed: str | None) -> str | None:
+    """Whitespace-normalize a non-empty extracted ``\\boxed{...}`` answer string."""
+    if not boxed:
+        return None
+    norm = " ".join(boxed.strip().split())
+    return norm if norm else None
+
+
+def summarize_multisample_results(
+    per_item_samples: Sequence[Sequence[Mapping[str, Any]]],
+    n_samples: int,
+) -> dict[str, Any]:
+    """Aggregate single- or multi-sample graded completions across problems.
+
+    Always computes ``acc`` / ``strict_acc`` (``avg@n``), ``lenient_acc``,
+    ``boxed_valid_rate``, ``pass_at_k_strict``, ``pass_at_k_lenient``, and
+    ``mean_gen_tokens``. When ``n_samples > 1``, also populates unbiased
+    ``pass_at_k``, ``lenient_pass_at_k``, ``pass_at_k_curve`` (power-of-two
+    points up to ``n_samples``), and ``mean_unique_boxed``.
+    """
+    if isinstance(n_samples, bool) or n_samples < 1:
+        raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
+
+    n_items = len(per_item_samples)
+    curve_ks = pass_at_k_curve_ks(n_samples)
+
+    if n_items == 0:
+        empty: dict[str, Any] = {
+            "n_items": 0,
+            "n_samples": n_samples,
+            "acc": 0.0,
+            "strict_acc": 0.0,
+            "lenient_acc": 0.0,
+            "pass_at_k_strict": 0.0,
+            "pass_at_k_lenient": 0.0,
+            "boxed_valid_rate": 0.0,
+            "mean_gen_tokens": 0.0,
+        }
+        if n_samples > 1:
+            empty["pass_at_k"] = 0.0
+            empty["lenient_pass_at_k"] = 0.0
+            empty["pass_at_k_curve"] = {str(k): 0.0 for k in curve_ks}
+            empty["mean_unique_boxed"] = 0.0
+        return empty
+
+    strict_avgs: list[float] = []
+    lenient_avgs: list[float] = []
+    boxed_avgs: list[float] = []
+    strict_pass_n: list[float] = []
+    lenient_pass_n: list[float] = []
+    curve_accum: dict[int, float] = {k: 0.0 for k in curve_ks}
+    unique_boxed_counts: list[float] = []
+    gen_tokens: list[float] = []
+
+    for item_idx, samples in enumerate(per_item_samples):
+        n_i = len(samples)
+        if n_i == 0:
+            raise ValueError(f"Item {item_idx} has 0 graded samples.")
+        c_strict = sum(1 for g in samples if bool(g["strict_correct"]))
+        c_lenient = sum(1 for g in samples if bool(g["lenient_correct"]))
+        c_boxed = sum(1 for g in samples if bool(g["boxed_valid"]))
+
+        strict_avgs.append(float(c_strict) / float(n_i))
+        lenient_avgs.append(float(c_lenient) / float(n_i))
+        boxed_avgs.append(float(c_boxed) / float(n_i))
+
+        k_eff = min(n_samples, n_i)
+        strict_pass_n.append(estimate_pass_at_k(n_i, c_strict, k_eff))
+        lenient_pass_n.append(estimate_pass_at_k(n_i, c_lenient, k_eff))
+
+        for k in curve_ks:
+            curve_accum[k] += estimate_pass_at_k(n_i, c_strict, min(k, n_i))
+
+        unique_answers = {
+            norm
+            for g in samples
+            if (norm := normalize_boxed_answer(g.get("strict_pred"))) is not None
+        }
+        unique_boxed_counts.append(float(len(unique_answers)))
+
+        for g in samples:
+            if g.get("num_gen_tokens") is not None:
+                gen_tokens.append(float(g["num_gen_tokens"]))
+
+    mean_strict = sum(strict_avgs) / float(n_items)
+    mean_lenient = sum(lenient_avgs) / float(n_items)
+    mean_boxed = sum(boxed_avgs) / float(n_items)
+    mean_pass_strict = sum(strict_pass_n) / float(n_items)
+    mean_pass_lenient = sum(lenient_pass_n) / float(n_items)
+    mean_gen_tokens = sum(gen_tokens) / float(len(gen_tokens)) if gen_tokens else 0.0
+
+    summary: dict[str, Any] = {
+        "n_items": n_items,
+        "n_samples": n_samples,
+        "acc": mean_strict,
+        "strict_acc": mean_strict,
+        "lenient_acc": mean_lenient,
+        "pass_at_k_strict": mean_pass_strict,
+        "pass_at_k_lenient": mean_pass_lenient,
+        "boxed_valid_rate": mean_boxed,
+        "mean_gen_tokens": mean_gen_tokens,
+    }
+    if n_samples > 1:
+        summary["pass_at_k"] = mean_pass_strict
+        summary["lenient_pass_at_k"] = mean_pass_lenient
+        summary["pass_at_k_curve"] = {
+            str(k): curve_accum[k] / float(n_items) for k in curve_ks
+        }
+        summary["mean_unique_boxed"] = sum(unique_boxed_counts) / float(n_items)
+
+    return summary
+
+
 def summarize_eval_results(records: Sequence[Mapping[str, Any]]) -> dict[str, float]:
     """Aggregate ``acc``, ``strict_acc``, ``lenient_acc``, ``boxed_valid_rate``, and ``mean_gen_tokens``."""
     n = len(records)

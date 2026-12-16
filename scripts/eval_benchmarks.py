@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import gc
+import importlib
 import json
+import os
 import random
 import re
 import sys
@@ -11,6 +14,9 @@ import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+os.environ.setdefault("USE_TF", "0")
+os.environ.setdefault("USE_FLAX", "0")
 
 import torch
 from datasets import load_dataset
@@ -25,6 +31,8 @@ from src.eval_utils import (
     format_mmlu_pro_question,
     grade_math_response,
     grade_mmlu_pro_response,
+    normalize_boxed_answer,
+    summarize_multisample_results,
 )
 from src.formatting import (
     FEW_SHOT_STOP_SEQUENCES,
@@ -328,6 +336,156 @@ def generate_responses_batched(
     return results
 
 
+def _import_vllm() -> tuple[Any, Any]:
+    """Lazily import ``LLM`` and ``SamplingParams`` from ``vllm``."""
+    try:
+        from vllm import LLM, SamplingParams
+    except ImportError as exc:
+        raise RuntimeError(
+            "vLLM is not installed; run inside the container or omit --use_vllm."
+        ) from exc
+    return LLM, SamplingParams
+
+
+def create_vllm_engine(
+    model_path: str,
+    *,
+    dtype: str = "bfloat16",
+    tensor_parallel_size: int = 1,
+    gpu_memory_utilization: float = 0.90,
+    max_model_len: int | None = None,
+    trust_remote_code: bool = True,
+) -> Any:
+    """Initialize a single offline ``vllm.LLM`` engine for reuse across benchmarks."""
+    if tensor_parallel_size < 1:
+        raise ValueError(f"tensor_parallel_size must be >= 1, got {tensor_parallel_size}.")
+    if not (0.0 < gpu_memory_utilization <= 1.0):
+        raise ValueError(
+            f"gpu_memory_utilization must be in (0, 1], got {gpu_memory_utilization}."
+        )
+    if max_model_len is not None and max_model_len < 1:
+        raise ValueError(f"max_model_len must be >= 1 when set, got {max_model_len}.")
+
+    LLM, _ = _import_vllm()
+    llm_kwargs: dict[str, Any] = {
+        "model": model_path,
+        "tokenizer": model_path,
+        "dtype": dtype,
+        "tensor_parallel_size": tensor_parallel_size,
+        "gpu_memory_utilization": gpu_memory_utilization,
+        "trust_remote_code": trust_remote_code,
+    }
+    if max_model_len is not None:
+        llm_kwargs["max_model_len"] = max_model_len
+    return LLM(**llm_kwargs)
+
+
+def shutdown_vllm_engine(llm: Any | None = None) -> None:
+    """Tear down a vLLM engine cleanly and release distributed / CUDA resources."""
+    if llm is not None:
+        del llm
+    called: set[str] = set()
+    for mod_name in ("vllm.distributed.parallel_state", "vllm.distributed"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        for fn_name in ("destroy_model_parallel", "destroy_distributed_environment"):
+            if fn_name in called:
+                continue
+            fn = getattr(mod, fn_name, None)
+            if callable(fn):
+                called.add(fn_name)
+                try:
+                    fn()
+                except Exception:
+                    pass
+        if len(called) == 2:
+            break
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def generate_responses_vllm(
+    llm: Any,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    *,
+    n_samples: int = 1,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    max_new_tokens: int = 1024,
+    seed: int | None = None,
+    stop_strings: Sequence[str] | None = None,
+    use_tqdm: bool = True,
+) -> list[list[tuple[str, int]]]:
+    """Generate ``n_samples`` completions per prompt via an existing ``vllm.LLM`` engine.
+
+    Tokenizes prompts with ``add_special_tokens=True`` and passes explicit
+    ``prompt_token_ids`` so BOS/special tokens match the Hugging Face path bit-for-bit.
+    """
+    if n_samples < 1:
+        raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
+    if n_samples > 1 and temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0.0 when n_samples > 1, got {temperature}.")
+    if not prompts:
+        return []
+
+    _, SamplingParams = _import_vllm()
+
+    active_stops = list(stop_strings) if stop_strings else []
+    stop_arg = active_stops if active_stops else None
+
+    if n_samples == 1 and temperature <= 0.0:
+        sampling_params = SamplingParams(
+            n=1,
+            temperature=0.0,
+            max_tokens=max_new_tokens,
+            stop=stop_arg,
+        )
+    else:
+        sampling_params = SamplingParams(
+            n=n_samples,
+            temperature=temperature,
+            top_p=top_p,
+            max_tokens=max_new_tokens,
+            seed=seed,
+            stop=stop_arg,
+        )
+
+    prompt_inputs = [
+        {"prompt_token_ids": list(tokenizer.encode(prompt, add_special_tokens=True))}
+        for prompt in prompts
+    ]
+    request_outputs = llm.generate(prompt_inputs, sampling_params, use_tqdm=use_tqdm)
+    if len(request_outputs) != len(prompts):
+        raise ValueError(
+            f"vLLM returned {len(request_outputs)} outputs for {len(prompts)} prompts."
+        )
+
+    results: list[list[tuple[str, int]]] = []
+    for req_idx, req_out in enumerate(request_outputs):
+        candidates = list(req_out.outputs)
+        if len(candidates) != n_samples:
+            raise ValueError(
+                f"vLLM prompt {req_idx} returned {len(candidates)} samples, expected {n_samples}."
+            )
+        item_samples: list[tuple[str, int]] = []
+        for cand in candidates:
+            raw_text = str(cand.text)
+            cleaned = _clean_generated_text(raw_text, active_stops)
+            tok_ids = getattr(cand, "token_ids", None)
+            if tok_ids is not None:
+                n_tok = len(tok_ids)
+            else:
+                n_tok = len(tokenizer.encode(raw_text, add_special_tokens=False))
+            item_samples.append((cleaned, int(n_tok)))
+        results.append(item_samples)
+
+    return results
+
+
 def evaluate_benchmark(
     model: Any,
     tokenizer: Any,
@@ -342,8 +500,10 @@ def evaluate_benchmark(
     top_p: float = 0.95,
     max_new_tokens: int = 1024,
     batch_size: int = 16,
+    seed: int | None = None,
     device: torch.device | str = "cpu",
     predictions_path: Path | None = None,
+    vllm_engine: Any | None = None,
 ) -> dict[str, Any]:
     """Run generation + grading on a single benchmark and optionally save per-item JSONL."""
     t0 = time.time()
@@ -355,26 +515,38 @@ def evaluate_benchmark(
         else:
             prompts.append(format_zero_shot_prompt(item["question"]))
 
-    generations = generate_responses_batched(
-        model=model,
-        tokenizer=tokenizer,
-        prompts=prompts,
-        n_samples=n_samples,
-        temperature=temperature,
-        top_p=top_p,
-        max_new_tokens=max_new_tokens,
-        batch_size=batch_size,
-        stop_strings=FEW_SHOT_STOP_SEQUENCES,
-        device=device,
-    )
+    active_stops = list(FEW_SHOT_STOP_SEQUENCES) if few_shot else None
+    effective_temperature = temperature if n_samples > 1 else 0.0
+
+    if vllm_engine is not None:
+        generations = generate_responses_vllm(
+            llm=vllm_engine,
+            tokenizer=tokenizer,
+            prompts=prompts,
+            n_samples=n_samples,
+            temperature=effective_temperature,
+            top_p=top_p,
+            max_new_tokens=max_new_tokens,
+            seed=seed,
+            stop_strings=active_stops,
+            use_tqdm=True,
+        )
+    else:
+        generations = generate_responses_batched(
+            model=model,
+            tokenizer=tokenizer,
+            prompts=prompts,
+            n_samples=n_samples,
+            temperature=effective_temperature,
+            top_p=top_p,
+            max_new_tokens=max_new_tokens,
+            batch_size=batch_size,
+            stop_strings=active_stops,
+            device=device,
+        )
 
     per_item_records: list[dict[str, Any]] = []
-    strict_scores: list[float] = []
-    lenient_scores: list[float] = []
-    pass_strict_scores: list[float] = []
-    pass_lenient_scores: list[float] = []
-    boxed_scores: list[float] = []
-    token_counts: list[int] = []
+    per_item_graded_samples: list[list[dict[str, Any]]] = []
 
     for item, samples in zip(items, generations):
         graded_samples: list[dict[str, Any]] = []
@@ -394,31 +566,31 @@ def evaluate_benchmark(
                 )
             graded["response"] = resp_text
             graded_samples.append(graded)
-            token_counts.append(n_tok)
 
+        per_item_graded_samples.append(graded_samples)
         item_strict_avg = sum(float(g["strict_correct"]) for g in graded_samples) / len(graded_samples)
         item_lenient_avg = sum(float(g["lenient_correct"]) for g in graded_samples) / len(graded_samples)
         item_boxed_avg = sum(float(g["boxed_valid"]) for g in graded_samples) / len(graded_samples)
 
-        strict_scores.append(item_strict_avg)
-        lenient_scores.append(item_lenient_avg)
-        boxed_scores.append(item_boxed_avg)
-        pass_strict_scores.append(float(any(g["strict_correct"] for g in graded_samples)))
-        pass_lenient_scores.append(float(any(g["lenient_correct"] for g in graded_samples)))
-
-        per_item_records.append(
-            {
-                "id": item["id"],
-                "benchmark": benchmark,
-                "gold": item["gold"],
-                "n_samples": n_samples,
-                "acc": item_strict_avg,
-                "strict_acc": item_strict_avg,
-                "lenient_acc": item_lenient_avg,
-                "boxed_valid_rate": item_boxed_avg,
-                "samples": graded_samples,
+        item_record: dict[str, Any] = {
+            "id": item["id"],
+            "benchmark": benchmark,
+            "gold": item["gold"],
+            "n_samples": n_samples,
+            "acc": item_strict_avg,
+            "strict_acc": item_strict_avg,
+            "lenient_acc": item_lenient_avg,
+            "boxed_valid_rate": item_boxed_avg,
+            "samples": graded_samples,
+        }
+        if n_samples > 1:
+            unique_boxed = {
+                norm
+                for g in graded_samples
+                if (norm := normalize_boxed_answer(g.get("strict_pred"))) is not None
             }
-        )
+            item_record["unique_boxed_count"] = len(unique_boxed)
+        per_item_records.append(item_record)
 
     if predictions_path is not None:
         predictions_path.parent.mkdir(parents=True, exist_ok=True)
@@ -426,19 +598,10 @@ def evaluate_benchmark(
             for rec in per_item_records:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    n = max(len(items), 1)
-    mean_strict = sum(strict_scores) / n
-    summary = {
+    agg = summarize_multisample_results(per_item_graded_samples, n_samples=n_samples)
+    summary: dict[str, Any] = {
         "benchmark": benchmark,
-        "n_items": len(items),
-        "n_samples": n_samples,
-        "acc": mean_strict,
-        "strict_acc": mean_strict,
-        "lenient_acc": sum(lenient_scores) / n,
-        "pass_at_k_strict": sum(pass_strict_scores) / n,
-        "pass_at_k_lenient": sum(pass_lenient_scores) / n,
-        "boxed_valid_rate": sum(boxed_scores) / n,
-        "mean_gen_tokens": sum(token_counts) / max(len(token_counts), 1),
+        **agg,
         "elapsed_sec": round(time.time() - t0, 2),
     }
     return summary
@@ -452,7 +615,15 @@ def render_summary_markdown(output_dir: Path, benchmarks: Sequence[str] = SUPPOR
             with path.open("r", encoding="utf-8") as fh:
                 run_summaries.append(json.load(fh))
 
-    preferred_order = {"base_0shot": 0, "base_4shot": 1, "sft": 2, "dft": 3, "dft_bridge": 4}
+    preferred_order = {
+        "base_0shot": 0,
+        "base_4shot": 1,
+        "sft": 2,
+        "dft": 3,
+        "dft_bridge": 4,
+        "set_nll": 5,
+        "norm_sft": 6,
+    }
     run_summaries.sort(
         key=lambda r: (preferred_order.get(r.get("run_name", ""), 99), r.get("run_name", ""))
     )
@@ -486,13 +657,19 @@ def render_summary_markdown(output_dir: Path, benchmarks: Sequence[str] = SUPPOR
         for b in present_benchmarks:
             if b in b_map:
                 m = b_map[b]
-                k_tag = f" @{m['n_samples']}" if m.get("n_samples", 1) > 1 else ""
+                n_s = int(m.get("n_samples", 1))
                 boxed_rate = m.get("boxed_valid_rate", m.get("xml_valid_rate", 0.0))
                 cell = (
                     f"{100.0 * m['strict_acc']:.1f}% / "
                     f"{100.0 * m['lenient_acc']:.1f}% / "
-                    f"{100.0 * boxed_rate:.1f}%{k_tag}"
+                    f"{100.0 * boxed_rate:.1f}%"
                 )
+                if n_s > 1:
+                    pass_k = m.get("pass_at_k", m.get("pass_at_k_strict"))
+                    if pass_k is not None:
+                        cell += f" (avg@{n_s}, pass@{n_s}={100.0 * float(pass_k):.1f}%)"
+                    else:
+                        cell += f" @{n_s}"
                 row_cells.append(cell)
                 tok_vals.append(float(m.get("mean_gen_tokens", 0.0)))
             else:
@@ -547,6 +724,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="bfloat16",
         choices=sorted(DTYPE_MAP.keys()),
     )
+    parser.add_argument("--use_vllm", action="store_true")
+    parser.add_argument("--tensor_parallel_size", type=int, default=1)
+    parser.add_argument("--gpu_memory_utilization", type=float, default=0.90)
+    parser.add_argument("--max_model_len", type=int, default=None)
     parser.add_argument("--summary_only", action="store_true")
     return parser.parse_args(argv)
 
@@ -568,6 +749,10 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if not args.model_path:
         raise ValueError("--model_path is required unless --summary_only is set.")
+    if args.n_samples < 1 or args.amc23_n_samples < 1:
+        raise ValueError(
+            f"n_samples ({args.n_samples}) and amc23_n_samples ({args.amc23_n_samples}) must be >= 1."
+        )
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -580,77 +765,104 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     device = torch.device(args.device)
     dtype = resolve_dtype(args.dtype, device)
+    backend = "vllm" if args.use_vllm else "hf"
     print(
-        f"[eval:{run_name}] Loading {args.model_path} on {device} ({dtype}), "
-        f"few_shot={args.few_shot}",
+        f"[eval:{run_name}] Loading {args.model_path} backend={backend} on {device} "
+        f"({args.dtype if args.use_vllm else dtype}), few_shot={args.few_shot}",
         flush=True,
     )
     tokenizer = AutoTokenizer.from_pretrained(args.model_path)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    model = AutoModelForCausalLM.from_pretrained(args.model_path, torch_dtype=dtype)
-    model.to(device)
-    model.eval()
+    model: Any = None
+    vllm_engine: Any = None
+    if args.use_vllm:
+        vllm_engine = create_vllm_engine(
+            args.model_path,
+            dtype=args.dtype,
+            tensor_parallel_size=args.tensor_parallel_size,
+            gpu_memory_utilization=args.gpu_memory_utilization,
+            max_model_len=args.max_model_len,
+            trust_remote_code=True,
+        )
+    else:
+        model = AutoModelForCausalLM.from_pretrained(args.model_path, torch_dtype=dtype)
+        model.to(device)
+        model.eval()
 
-    math_exemplars = load_math_exemplars(n_exemplars=4) if args.few_shot else []
-    mmlu_exemplars = (
-        load_mmlu_pro_exemplars(n_exemplars=4)
-        if args.few_shot and "mmlu_pro" in benchmarks
-        else []
-    )
-
-    benchmark_summaries: dict[str, Any] = {}
-    for bench in benchmarks:
-        items = load_benchmark_items(
-            bench,
-            mmlu_limit=args.mmlu_limit,
-            seed=args.seed,
-            max_items=args.max_items,
-        )
-        n_samp = args.amc23_n_samples if bench == "amc23" else args.n_samples
-        print(
-            f"[eval:{run_name}] Running {bench} ({len(items)} items, n_samples={n_samp})",
-            flush=True,
-        )
-        summary = evaluate_benchmark(
-            model=model,
-            tokenizer=tokenizer,
-            benchmark=bench,
-            items=items,
-            few_shot=args.few_shot,
-            math_exemplars=math_exemplars,
-            mmlu_exemplars=mmlu_exemplars,
-            n_samples=n_samp,
-            temperature=args.temperature,
-            top_p=args.top_p,
-            max_new_tokens=args.max_new_tokens,
-            batch_size=args.batch_size,
-            device=device,
-            predictions_path=run_dir / f"{bench}.jsonl",
-        )
-        benchmark_summaries[bench] = summary
-        print(
-            f"[eval:{run_name}] {bench}: "
-            f"strict={100*summary['strict_acc']:.1f}% "
-            f"lenient={100*summary['lenient_acc']:.1f}% "
-            f"boxed={100*summary['boxed_valid_rate']:.1f}% "
-            f"mean_tok={summary['mean_gen_tokens']:.1f} ({summary['elapsed_sec']}s)",
-            flush=True,
+    try:
+        math_exemplars = load_math_exemplars(n_exemplars=4) if args.few_shot else []
+        mmlu_exemplars = (
+            load_mmlu_pro_exemplars(n_exemplars=4)
+            if args.few_shot and "mmlu_pro" in benchmarks
+            else []
         )
 
-    run_payload = {
-        "run_name": run_name,
-        "model_path": args.model_path,
-        "few_shot": args.few_shot,
-        "seed": args.seed,
-        "benchmarks": benchmark_summaries,
-    }
-    with (run_dir / "summary.json").open("w", encoding="utf-8") as fh:
-        json.dump(run_payload, fh, indent=2)
+        benchmark_summaries: dict[str, Any] = {}
+        for bench in benchmarks:
+            items = load_benchmark_items(
+                bench,
+                mmlu_limit=args.mmlu_limit,
+                seed=args.seed,
+                max_items=args.max_items,
+            )
+            n_samp = args.amc23_n_samples if bench == "amc23" else args.n_samples
+            print(
+                f"[eval:{run_name}] Running {bench} ({len(items)} items, n_samples={n_samp})",
+                flush=True,
+            )
+            summary = evaluate_benchmark(
+                model=model,
+                tokenizer=tokenizer,
+                benchmark=bench,
+                items=items,
+                few_shot=args.few_shot,
+                math_exemplars=math_exemplars,
+                mmlu_exemplars=mmlu_exemplars,
+                n_samples=n_samp,
+                temperature=args.temperature,
+                top_p=args.top_p,
+                max_new_tokens=args.max_new_tokens,
+                batch_size=args.batch_size,
+                seed=args.seed,
+                device=device,
+                predictions_path=run_dir / f"{bench}.jsonl",
+                vllm_engine=vllm_engine,
+            )
+            benchmark_summaries[bench] = summary
+            extra = ""
+            if n_samp > 1 and "pass_at_k" in summary:
+                extra = (
+                    f" pass@{n_samp}={100*summary['pass_at_k']:.1f}%"
+                    f" uniq_boxed={summary.get('mean_unique_boxed', 0.0):.2f}"
+                )
+            print(
+                f"[eval:{run_name}] {bench}: "
+                f"strict={100*summary['strict_acc']:.1f}% "
+                f"lenient={100*summary['lenient_acc']:.1f}% "
+                f"boxed={100*summary['boxed_valid_rate']:.1f}%{extra} "
+                f"mean_tok={summary['mean_gen_tokens']:.1f} ({summary['elapsed_sec']}s)",
+                flush=True,
+            )
 
-    md = render_summary_markdown(output_dir, benchmarks=benchmarks)
-    print("\n" + md, flush=True)
+        run_payload = {
+            "run_name": run_name,
+            "model_path": args.model_path,
+            "backend": backend,
+            "few_shot": args.few_shot,
+            "seed": args.seed,
+            "benchmarks": benchmark_summaries,
+        }
+        with (run_dir / "summary.json").open("w", encoding="utf-8") as fh:
+            json.dump(run_payload, fh, indent=2)
+
+        md = render_summary_markdown(output_dir, benchmarks=benchmarks)
+        print("\n" + md, flush=True)
+    finally:
+        if vllm_engine is not None:
+            vllm_engine = None
+            shutdown_vllm_engine(None)
 
 
 if __name__ == "__main__":
