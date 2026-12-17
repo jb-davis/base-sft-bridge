@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 import torch
 
-from scripts import cache_sets, eval_benchmarks, summarize_runs, train
+from scripts import cache_sets, eval_benchmarks, inspect_cache, summarize_runs, train
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -861,3 +861,101 @@ def test_train_rejects_k_max_exceeding_cached_k_alt() -> None:
     )
     assert prepared_32[0]["target_s_ids"].shape == (4, 32)
     assert diag_32 is not None and diag_32["k_max"] == 32
+
+
+def test_inspect_cache_stats_inline_table_compare_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify inspect_cache global histogram, inline view, per-position table, and CLI."""
+
+    class _FakeTok:
+        _vocab = {
+            0: "Problem: 1+1?\nSolution:\n",
+            1: "Therefore",
+            2: " x",
+            3: "=",
+            4: "2",
+            10: "Thus",
+            11: "So",
+            12: " y",
+        }
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return "".join(self._vocab.get(int(i), f"<{i}>") for i in ids)
+
+    # Position 0 ('Therefore'): fs_overlap admits 'Thus' (0.30) and 'So' (0.15) -> |S|=3
+    # Position 1 (' x'): fs_blind admits ' y' (0.25), fs_priv/fs_overlap are singletons -> |S|=1
+    # Positions 2, 3 ('=', '2'): singletons across all sources -> |S|=1
+    rec = {
+        "prompt_zs_ids": torch.tensor([0], dtype=torch.int32),
+        "target_ids": torch.tensor([1, 2, 3, 4], dtype=torch.int32),
+        "q0_probs": torch.tensor([0.45, 0.70, 0.99, 0.98], dtype=torch.float16),
+        "fs_blind": {
+            "alt_ids": torch.tensor([[10, 11, 12], [12, 10, 11], [10, 11, 12], [10, 11, 12]], dtype=torch.int32),
+            "alt_scores": torch.tensor([[0.35, 0.20, 0.01], [0.25, 0.01, 0.01], [0.005, 0.001, 0.001], [0.005, 0.001, 0.001]], dtype=torch.float16),
+            "max_score": torch.tensor([0.45, 0.70, 0.99, 0.98], dtype=torch.float16),
+        },
+        "fs_priv": {
+            "alt_ids": torch.tensor([[10, 11, 12], [12, 10, 11], [10, 11, 12], [10, 11, 12]], dtype=torch.int32),
+            "alt_scores": torch.tensor([[0.30, 0.15, 0.01], [0.02, 0.01, 0.01], [0.005, 0.001, 0.001], [0.005, 0.001, 0.001]], dtype=torch.float16),
+            "max_score": torch.tensor([0.50, 0.92, 0.99, 0.98], dtype=torch.float16),
+        },
+        "fs_overlap": {
+            "alt_ids": torch.tensor([[10, 11, 12], [12, 10, 11], [10, 11, 12], [10, 11, 12]], dtype=torch.int32),
+            "alt_scores": torch.tensor([[0.30, 0.15, 0.01], [0.02, 0.01, 0.01], [0.005, 0.001, 0.001], [0.005, 0.001, 0.001]], dtype=torch.float16),
+            "max_score": torch.tensor([0.45, 0.70, 0.99, 0.98], dtype=torch.float16),
+        },
+    }
+
+    stats = inspect_cache.compute_cache_set_stats(
+        [rec], set_source="fs_overlap", tau_abs=0.05, tau_rel=0.25, k_max=4
+    )
+    assert stats["total_target_tokens"] == 4
+    assert stats["singleton_frac"] == pytest.approx(0.75)
+    assert stats["mean_set_size"] == pytest.approx((3 + 1 + 1 + 1) / 4)
+    assert stats["size_histogram"] == {"1": 3, "3": 1}
+
+    # Capacity guard when k_max > cached_k_alt + 1 (cached k_alt=3 -> max k_max=4).
+    with pytest.raises(ValueError, match="exceeds cached candidate capacity"):
+        inspect_cache.compute_cache_set_stats(
+            [rec], set_source="fs_overlap", k_max=8
+        )
+
+    text = inspect_cache.format_example_inspection(
+        rec,
+        _FakeTok(),
+        idx=0,
+        set_source="fs_overlap",
+        tau_abs=0.05,
+        tau_rel=0.25,
+        k_max=4,
+        compare_sources=True,
+    )
+    assert "[Therefore | Thus:0.30, So:0.15] x=2" in text
+    assert "fs_blind=[" in text and "fs_priv=[" in text and "fs_overlap=[" in text
+    # Position 1 shows up under compare_sources because fs_blind admitted ' y'.
+    assert "' y':0.25" in text
+
+    # Full CLI smoke test against a saved .pt file.
+    cache_file = tmp_path / "mini_sets.pt"
+    torch.save({"metadata": {"model_id": "fake/model"}, "records": [rec]}, cache_file)
+    monkeypatch.setattr(inspect_cache.AutoTokenizer, "from_pretrained", lambda *_a, **_kw: _FakeTok())
+
+    inspect_cache.main(
+        [
+            "--cache_path",
+            str(cache_file),
+            "--set_source",
+            "fs_overlap",
+            "--k_max",
+            "4",
+            "--n_examples",
+            "1",
+            "--all_positions",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert "=== Token Set Cache Summary ===" in out
+    assert "|S|=1: 75.00%" in out
+    assert "[Therefore | Thus:0.30, So:0.15] x=2" in out
+    assert "(singleton)" in out

@@ -21,6 +21,7 @@ base-sft-bridge/
 ├── scripts/
 │   ├── cache_q0.py              # Precompute frozen 4-shot target-token probabilities q_0
 │   ├── cache_sets.py            # Precompute candidate token sets (fs_blind, fs_priv, fs_overlap) with KV-prefix reuse
+│   ├── inspect_cache.py         # Human-readable CPU inspector for cached sets (inline view, per-token table, histogram)
 │   ├── train.py                 # Full-parameter bfloat16 AdamW trainer (shared batch order & cosine schedule)
 │   ├── eval_benchmarks.py       # MATH-500, AMC23 (avg@16/pass@k), MinervaMath, MMLU-Pro evaluator (HF + vLLM)
 │   ├── summarize_runs.py        # Cross-arm comparison_summary.{md,json} aggregator
@@ -144,6 +145,8 @@ CUDA_VISIBLE_DEVICES=1 bash scripts/run_arm.sh Qwen/Qwen3-4B-Base set_nll_fs_ove
 
 - **Hyperparameter ablations without re-caching:** Pass `TAU_ABS`, `TAU_REL`, `K_MAX` (up to `K_ALT + 1 = 32`), and a custom `RUN_NAME` to `scripts/run_arm.sh`:
   `TAU_ABS=0.02 K_MAX=16 RUN_NAME=set_nll_fs_overlap_t002_k16 bash scripts/run_arm.sh Qwen/Qwen3-4B-Base set_nll_fs_overlap`
+- **Inspecting cached token sets on CPU:** View inline `[y* | alt1:p1, alt2:p2]` annotations, per-position tables, and set-size histograms for any threshold before launching training:
+  `python3 -m scripts.inspect_cache --cache_path data_cache/sets_Qwen3-4B-Base_n100000.pt --set_source fs_overlap --tau_abs 0.05 --tau_rel 0.25 --k_max 8 --compare_sources`
 - **Full serial single-GPU run:** `sbatch scripts/slurm_set_nll.sbatch` (no extra args) runs `scripts/run_set_nll.sh`.
 - **Resuming after preemption/timeout:** `RESUME=1` is enabled by default — resubmitting the exact same command skips completed cache/train/eval arms and atomically updates `${OUTPUT_ROOT}/comparison_summary.{md,json}`. Set `FORCE_RERUN=1` to ignore existing checkpoints and recompute.
 - **Stage filters:** Override `SKIP_BASE_EVAL=1`, `SKIP_TRAIN=1`, `SKIP_EVAL=1`, `RUN_NORM_SFT=0`, or `USE_VLLM=0` via environment variables.
