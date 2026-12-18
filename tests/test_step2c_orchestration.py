@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 import torch
 
-from scripts import cache_sets, eval_benchmarks, inspect_cache, summarize_runs, train
+from scripts import analyze_token_sets, cache_sets, eval_benchmarks, inspect_cache, summarize_runs, train
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -959,3 +959,90 @@ def test_inspect_cache_stats_inline_table_compare_and_cli(
     assert "|S|=1: 75.00%" in out
     assert "[Therefore | Thus:0.30, So:0.15] x=2" in out
     assert "(singleton)" in out
+
+
+def test_analyze_token_sets_categories_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify token classification, vectorized category breakdown, number->number tracking, and CLI."""
+    assert analyze_token_sets.classify_token_text(" 42") == "number"
+    assert analyze_token_sets.classify_token_text(" +") == "math_op"
+    assert analyze_token_sets.classify_token_text(" $\\") == "latex_delim"
+    assert analyze_token_sets.classify_token_text("boxed") == "latex_delim"
+    assert analyze_token_sets.classify_token_text(" N") == "variable"
+    assert analyze_token_sets.classify_token_text(" Therefore") == "discourse_func"
+    assert analyze_token_sets.classify_token_text(" calculated") == "prose_word"
+    assert analyze_token_sets.classify_token_text(".\n\n") == "whitespace_punct"
+    assert analyze_token_sets.classify_token_text("<|endoftext|>", is_special=True) == "eos_special"
+
+    class _FakeTok:
+        all_special_ids = [99]
+        eos_token_id = 99
+        _vocab = {
+            1: " Therefore",
+            2: "1",
+            3: " N",
+            4: " calculated",
+            5: "=",
+            10: " Thus",
+            11: "4",
+            12: " C",
+            13: " located",
+            99: "<|endoftext|>",
+        }
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return "".join(self._vocab.get(int(i), f"<{i}>") for i in ids)
+
+    # 5 tokens: ' Therefore' (discourse), '1' (number), ' N' (variable), ' calculated' (prose), '=' (math_op)
+    # In fs_blind: '1' admits '4' (number->number!), ' Therefore' admits ' Thus', ' N' admits ' C', ' calculated' admits ' located'.
+    # In fs_overlap: '1' is filtered to singleton (0 number->number!), others still admitted.
+    rec = {
+        "prompt_zs_ids": torch.tensor([1], dtype=torch.int32),
+        "target_ids": torch.tensor([1, 2, 3, 4, 5], dtype=torch.int32),
+        "fs_blind": {
+            "alt_ids": torch.tensor([[10, 11], [11, 10], [12, 10], [13, 10], [10, 11]], dtype=torch.int32),
+            "alt_scores": torch.tensor([[0.35, 0.01], [0.30, 0.01], [0.25, 0.01], [0.28, 0.01], [0.01, 0.01]], dtype=torch.float16),
+            "max_score": torch.tensor([0.50, 0.50, 0.50, 0.50, 0.99], dtype=torch.float16),
+        },
+        "fs_overlap": {
+            "alt_ids": torch.tensor([[10, 11], [11, 10], [12, 10], [13, 10], [10, 11]], dtype=torch.int32),
+            "alt_scores": torch.tensor([[0.35, 0.01], [0.02, 0.01], [0.25, 0.01], [0.28, 0.01], [0.01, 0.01]], dtype=torch.float16),
+            "max_score": torch.tensor([0.50, 0.80, 0.50, 0.50, 0.99], dtype=torch.float16),
+        },
+    }
+
+    cache_file = tmp_path / "sets_fake.pt"
+    torch.save({"metadata": {"model_id": "fake/Model-4B"}, "records": [rec]}, cache_file)
+    monkeypatch.setattr(analyze_token_sets.AutoTokenizer, "from_pretrained", lambda *_a, **_kw: _FakeTok())
+
+    md_out = tmp_path / "analysis.md"
+    js_out = tmp_path / "analysis.json"
+    analyze_token_sets.main(
+        [
+            "--cache_paths",
+            str(cache_file),
+            "--sources",
+            "fs_blind,fs_overlap",
+            "--k_max",
+            "3",
+            "--markdown_out",
+            str(md_out),
+            "--json_out",
+            str(js_out),
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert "# Token Set Surface Analysis" in out
+    assert md_out.is_file() and js_out.is_file()
+    data = json.loads(js_out.read_text(encoding="utf-8"))
+    blind = data["Model-4B"]["fs_blind"]
+    overlap = data["Model-4B"]["fs_overlap"]
+
+    assert blind["number_to_number_alts"] == 1
+    assert overlap["number_to_number_alts"] == 0
+    assert overlap["by_y_category"]["math_op"]["non_singleton_rate"] == pytest.approx(0.0)
+    assert overlap["by_y_category"]["variable"]["non_singleton_rate"] == pytest.approx(1.0)
+    assert overlap["by_y_category"]["discourse_func"]["non_singleton_rate"] == pytest.approx(1.0)
+    assert overlap["by_y_category"]["prose_word"]["non_singleton_rate"] == pytest.approx(1.0)
