@@ -266,6 +266,7 @@ def analyze_cache_source(
             tau_abs=tau_abs,
             tau_rel=tau_rel,
             k_max=k_max,
+            assume_unique=True,
         )
         cat_lut = _ensure_lut(s_ids)
 
@@ -494,6 +495,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     all_results: dict[str, dict[str, Any]] = {}
     for cache_path_str in args.cache_paths:
         cache_path = Path(cache_path_str)
+        print(f"[analyze] Loading {cache_path} ...", file=sys.stderr, flush=True)
         payload = torch.load(cache_path, map_location="cpu", weights_only=False)
         records = payload["records"]
         meta = payload.get("metadata", {})
@@ -505,6 +507,11 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         by_src: dict[str, Any] = {}
         for src in sources:
+            print(
+                f"[analyze] {label}: analyzing {src} ({len(records) if args.max_examples <= 0 else min(len(records), args.max_examples)} examples) ...",
+                file=sys.stderr,
+                flush=True,
+            )
             by_src[src] = analyze_cache_source(
                 records,
                 tokenizer=tokenizer,
