@@ -10,6 +10,7 @@ import math
 import os
 import random
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -813,6 +814,59 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def _ensure_local_multimodal_processor_files(model_path: str) -> None:
+    """Backfill processor JSONs into a local checkpoint dir from its base model cache.
+
+    Needed for VLM-wrapped base models (e.g., ``google/gemma-3-4b-pt``) where vLLM
+    checks ``preprocessor_config.json`` when loading a fine-tuned ``final/`` dir.
+    """
+    ckpt_dir = Path(model_path)
+    if not ckpt_dir.is_dir():
+        return
+    if (ckpt_dir / "preprocessor_config.json").exists():
+        return
+
+    train_cfg_path = ckpt_dir.parent / "train_config.json"
+    if not train_cfg_path.is_file():
+        return
+    try:
+        cfg = json.loads(train_cfg_path.read_text(encoding="utf-8"))
+        base_model_id = cfg.get("model_id")
+    except Exception:
+        return
+    if not isinstance(base_model_id, str) or not base_model_id:
+        return
+
+    filenames = (
+        "preprocessor_config.json",
+        "processor_config.json",
+        "image_processor_config.json",
+    )
+    src_dir = Path(base_model_id)
+    if src_dir.is_dir():
+        for fname in filenames:
+            src_file = src_dir / fname
+            if src_file.is_file() and not (ckpt_dir / fname).exists():
+                shutil.copy2(src_file, ckpt_dir / fname)
+        return
+
+    try:
+        from huggingface_hub import hf_hub_download
+    except Exception:
+        return
+
+    for fname in filenames:
+        dst_file = ckpt_dir / fname
+        if dst_file.exists():
+            continue
+        try:
+            cached = hf_hub_download(repo_id=base_model_id, filename=fname, local_files_only=True)
+            if cached and Path(cached).is_file():
+                shutil.copy2(cached, dst_file)
+        except Exception:
+            continue
+
+
 def _sanitize_run_name(model_path: str, few_shot: bool) -> str:
     base = Path(model_path).name or model_path.replace("/", "_")
     clean = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("_")
@@ -941,6 +995,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     vllm_engine: Any = None
     try:
         if args.use_vllm:
+            _ensure_local_multimodal_processor_files(args.model_path)
             vllm_engine = create_vllm_engine(
                 args.model_path,
                 dtype=args.dtype,

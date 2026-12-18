@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -751,9 +752,44 @@ def train_loop(
             torch.save(model.state_dict(), final_dir / "model.pt")
         if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
             tokenizer.save_pretrained(final_dir)
+        model_id_hint = getattr(getattr(model, "config", None), "_name_or_path", None)
+        if isinstance(model_id_hint, str) and model_id_hint:
+            _copy_multimodal_processor_files(model_id_hint, final_dir)
         print(f"[train:{mode}] Saved final checkpoint to {final_dir}", flush=True)
 
     return telemetry_rows
+
+
+def _copy_multimodal_processor_files(model_id: str, final_dir: Path) -> None:
+    """Copy processor JSONs for VLM-wrapped base models (e.g. Gemma-3) for offline vLLM."""
+    filenames = (
+        "preprocessor_config.json",
+        "processor_config.json",
+        "image_processor_config.json",
+    )
+    src_dir = Path(model_id)
+    if src_dir.is_dir():
+        for fname in filenames:
+            src_file = src_dir / fname
+            if src_file.is_file() and not (final_dir / fname).exists():
+                shutil.copy2(src_file, final_dir / fname)
+        return
+
+    try:
+        from huggingface_hub import hf_hub_download
+    except Exception:
+        return
+
+    for fname in filenames:
+        dst_file = final_dir / fname
+        if dst_file.exists():
+            continue
+        try:
+            cached = hf_hub_download(repo_id=model_id, filename=fname, local_files_only=True)
+            if cached and Path(cached).is_file():
+                shutil.copy2(cached, dst_file)
+        except Exception:
+            continue
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
