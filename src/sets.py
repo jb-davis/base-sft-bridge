@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Sequence
+
 import torch
 
 
@@ -14,6 +16,7 @@ def materialize_token_sets(
     tau_rel: float = 0.25,
     k_max: int = 8,
     assume_unique: bool = False,
+    force_singleton_ids: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Materialize padded candidate token sets ``s_ids`` of shape ``[..., k_max]`` (``int32``).
 
@@ -21,6 +24,9 @@ def materialize_token_sets(
     Columns ``1..k_max-1`` contain distinct non-reference alternatives from ``alt_ids``
     that satisfy ``alt_scores >= max(tau_abs, tau_rel * max_score)`` (with ``-1`` padding).
     If any position has ``target_ids < 0`` (e.g., ``-100`` padding), the entire row is ``-1``.
+    If ``force_singleton_ids`` is given (e.g., ``[eos_token_id]``), any position where
+    ``y_star`` is in ``force_singleton_ids`` admits zero alternatives so termination/control
+    tokens always receive exact SFT supervision.
     """
     if k_max < 1:
         raise ValueError(f"k_max must be >= 1, got {k_max}.")
@@ -56,8 +62,16 @@ def materialize_token_sets(
 
     # Defense-in-depth: never allow y_star or negative IDs in columns 1:,
     # and enforce both absolute and relative score thresholds.
+    allow_alts = valid_pos
+    if force_singleton_ids:
+        forced_vals = sorted({int(x) for x in force_singleton_ids if int(x) >= 0})
+        if forced_vals:
+            forced_tensor = torch.tensor(forced_vals, device=device, dtype=torch.int32)
+            is_forced = torch.isin(y_star, forced_tensor)
+            allow_alts = allow_alts & (~is_forced)
+
     admitted = (
-        valid_pos.unsqueeze(-1)
+        allow_alts.unsqueeze(-1)
         & (alt_ids_i32 >= 0)
         & (alt_ids_i32 != y_star.unsqueeze(-1))
         & (scores_f >= threshold)

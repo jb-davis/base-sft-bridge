@@ -90,6 +90,7 @@ def prepare_training_records(
     tau_rel: float = 0.25,
     k_max: int = 8,
     chunk_size: int = 512,
+    force_singleton_ids: Sequence[int] | None = None,
 ) -> tuple[list[dict[str, torch.Tensor]], dict[str, Any] | None]:
     """Validate cache schema for ``mode`` and materialize per-example ``target_s_ids`` once.
 
@@ -268,6 +269,7 @@ def prepare_training_records(
                 tau_abs=tau_abs,
                 tau_rel=tau_rel,
                 k_max=k_max,
+                force_singleton_ids=force_singleton_ids,
             )
             sizes = (chunk_s_ids >= 0).sum(dim=-1)
             total_tokens += int(sizes.numel())
@@ -292,6 +294,9 @@ def prepare_training_records(
             "tau_abs": float(tau_abs),
             "tau_rel": float(tau_rel),
             "k_max": int(k_max),
+            "force_singleton_ids": sorted(
+                {int(x) for x in (force_singleton_ids or []) if int(x) >= 0}
+            ),
             "mean_set_size": float(total_size) / float(denom),
             "singleton_frac": float(total_singletons) / float(denom),
             "total_target_tokens": total_tokens,
@@ -513,6 +518,15 @@ def train_loop(
     elif _precomputed_set_diagnostics is not None and not is_set_mode:
         raise ValueError("_precomputed_set_diagnostics is only valid for set loss modes.")
     else:
+        loop_singleton_ids: list[int] | None = None
+        if tokenizer is not None:
+            cand_ids = [
+                getattr(tokenizer, "eos_token_id", None),
+                *(getattr(tokenizer, "all_special_ids", None) or []),
+            ]
+            loop_singleton_ids = sorted(
+                {int(x) for x in cand_ids if x is not None and int(x) >= 0}
+            )
         prepared_records, set_diagnostics = prepare_training_records(
             records,
             mode=mode,
@@ -520,6 +534,7 @@ def train_loop(
             tau_abs=tau_abs,
             tau_rel=tau_rel,
             k_max=k_max,
+            force_singleton_ids=loop_singleton_ids,
         )
 
     if set_diagnostics is not None:
@@ -853,6 +868,24 @@ def main(argv: Sequence[str] | None = None) -> None:
         flush=True,
     )
 
+    tokenizer = AutoTokenizer.from_pretrained(args.model_id)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    # Force EOS and special control tokens to strict singletons so 4-shot exemplar
+    # separators (e.g. "\n\n---\n\n") can never suppress <eos> during Set-NLL training.
+    force_singleton_ids = sorted(
+        {
+            int(x)
+            for x in [
+                cache_meta.get("eos_token_id"),
+                getattr(tokenizer, "eos_token_id", None),
+                *(getattr(tokenizer, "all_special_ids", None) or []),
+            ]
+            if x is not None and int(x) >= 0
+        }
+    )
+
     prepared_records, set_diagnostics = prepare_training_records(
         raw_records,
         mode=args.mode,
@@ -860,12 +893,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         tau_abs=args.tau_abs,
         tau_rel=args.tau_rel,
         k_max=args.k_max,
+        force_singleton_ids=force_singleton_ids,
     )
     del raw_records, payload
-
-    tokenizer = AutoTokenizer.from_pretrained(args.model_id)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
 
     model = AutoModelForCausalLM.from_pretrained(args.model_id, torch_dtype=dtype)
 

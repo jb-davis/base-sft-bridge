@@ -1046,3 +1046,36 @@ def test_analyze_token_sets_categories_and_cli(
     assert overlap["by_y_category"]["variable"]["non_singleton_rate"] == pytest.approx(1.0)
     assert overlap["by_y_category"]["discourse_func"]["non_singleton_rate"] == pytest.approx(1.0)
     assert overlap["by_y_category"]["prose_word"]["non_singleton_rate"] == pytest.approx(1.0)
+
+
+def test_eos_force_singleton_ids_prevents_eos_suppression() -> None:
+    """EOS / special control tokens must stay strict singletons even if an alt has prob 0.99."""
+    eos_id = 99
+    rec = {
+        "prompt_zs_ids": torch.tensor([1, 2], dtype=torch.int32),
+        "target_ids": torch.tensor([10, 20, eos_id], dtype=torch.int32),
+        "fs_blind": {
+            "alt_ids": torch.tensor([[11, 12], [21, 22], [30, 31]], dtype=torch.int32),
+            "alt_scores": torch.tensor([[0.40, 0.20], [0.01, 0.01], [0.99, 0.005]], dtype=torch.float16),
+            "max_score": torch.tensor([0.50, 0.95, 0.99], dtype=torch.float16),
+        },
+    }
+
+    # Without force_singleton_ids, alt 30 (score 0.99) would be admitted at eos_id.
+    prep_unforced, _ = train.prepare_training_records(
+        [rec], mode="set_nll", set_source="fs_blind", k_max=3
+    )
+    assert prep_unforced[0]["target_s_ids"][2].tolist() == [eos_id, 30, -1]
+
+    # With force_singleton_ids=[eos_id], pos 0 stays multi-token while eos_id is forced singleton.
+    prep_forced, diag = train.prepare_training_records(
+        [rec],
+        mode="set_nll",
+        set_source="fs_blind",
+        k_max=3,
+        force_singleton_ids=[eos_id],
+    )
+    assert prep_forced[0]["target_s_ids"][0].tolist() == [10, 11, 12]
+    assert prep_forced[0]["target_s_ids"][1].tolist() == [20, -1, -1]
+    assert prep_forced[0]["target_s_ids"][2].tolist() == [eos_id, -1, -1]
+    assert diag is not None and diag["force_singleton_ids"] == [eos_id]
