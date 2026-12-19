@@ -12,7 +12,6 @@ import random
 import re
 import shutil
 import sys
-import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -29,6 +28,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.summarize_runs import (
+    DEFAULT_BENCHMARKS as SUPPORTED_BENCHMARKS,
+    _atomic_write_text,
+    render_summary_markdown,
+)
 from src.data import load_math_exemplars
 from src.eval_utils import (
     count_unique_boxed,
@@ -44,7 +48,6 @@ from src.formatting import (
     format_zero_shot_prompt,
 )
 
-SUPPORTED_BENCHMARKS = ("math500", "amc23", "minervamath", "mmlu_pro")
 DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
@@ -690,6 +693,8 @@ def evaluate_benchmark(
             "boxed_valid_rate": item_boxed_avg,
             "samples": graded_samples,
         }
+        if benchmark == "mmlu_pro":
+            item_record["num_options"] = int(item.get("num_options", 10))
         if n_samples > 1:
             item_record["unique_boxed_count"] = count_unique_boxed(graded_samples)
         per_item_records.append(item_record)
@@ -707,111 +712,6 @@ def evaluate_benchmark(
         "elapsed_sec": round(time.time() - t0, 2),
     }
     return summary
-
-
-def render_summary_markdown(output_dir: Path, benchmarks: Sequence[str] = SUPPORTED_BENCHMARKS) -> str:
-    """Aggregate all ``{output_dir}/*/summary.json`` files into a unified Markdown table."""
-    run_summaries: list[dict[str, Any]] = []
-    if output_dir.exists():
-        for path in sorted(output_dir.glob("*/summary.json")):
-            with path.open("r", encoding="utf-8") as fh:
-                run_summaries.append(json.load(fh))
-
-    preferred_order = {
-        "base_0shot": 0,
-        "base_4shot": 1,
-        "sft": 2,
-        "dft": 3,
-        "dft_bridge": 4,
-        "set_nll": 5,
-        "norm_sft": 6,
-    }
-    run_summaries.sort(
-        key=lambda r: (preferred_order.get(r.get("run_name", ""), 99), r.get("run_name", ""))
-    )
-
-    present_benchmarks = [
-        b
-        for b in benchmarks
-        if any(b in r.get("benchmarks", {}) for r in run_summaries)
-    ]
-    if not present_benchmarks:
-        present_benchmarks = list(benchmarks)
-
-    headers = ["Run", "Mode"]
-    for b in present_benchmarks:
-        headers.append(f"{b} (strict / lenient / boxed)")
-    headers.append("Mean Gen Tokens")
-
-    lines = [
-        "# Benchmark Evaluation Summary",
-        "",
-        "| " + " | ".join(headers) + " |",
-        "| " + " | ".join(["---"] * len(headers)) + " |",
-    ]
-
-    for run in run_summaries:
-        run_name = run.get("run_name", "unknown")
-        shot_mode = "4-shot" if run.get("few_shot") else "0-shot"
-        b_map = run.get("benchmarks", {})
-        row_cells = [run_name, shot_mode]
-        tok_vals: list[float] = []
-        for b in present_benchmarks:
-            if b in b_map:
-                m = b_map[b]
-                n_s = int(m.get("n_samples", 1))
-                boxed_rate = m.get("boxed_valid_rate", m.get("xml_valid_rate", 0.0))
-                cell = (
-                    f"{100.0 * m['strict_acc']:.1f}% / "
-                    f"{100.0 * m['lenient_acc']:.1f}% / "
-                    f"{100.0 * boxed_rate:.1f}%"
-                )
-                if n_s > 1:
-                    pass_k = m.get("pass_at_k")
-                    if pass_k is None:
-                        pass_k = m.get("pass_at_k_strict")
-                    if pass_k is not None:
-                        cell += f" (avg@{n_s}, pass@{n_s}={100.0 * float(pass_k):.1f}%)"
-                    else:
-                        cell += f" @{n_s}"
-                row_cells.append(cell)
-                tok_vals.append(float(m.get("mean_gen_tokens", 0.0)))
-            else:
-                row_cells.append("—")
-        mean_toks = sum(tok_vals) / len(tok_vals) if tok_vals else 0.0
-        row_cells.append(f"{mean_toks:.1f}")
-        lines.append("| " + " | ".join(row_cells) + " |")
-
-    markdown = "\n".join(lines) + "\n"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(output_dir / "summary.md", markdown)
-    return markdown
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 text via a sibling temp file + ``os.replace``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = fh.name
-            fh.write(text)
-            fh.flush()
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
 
 
 def _ensure_local_multimodal_processor_files(model_path: str) -> None:

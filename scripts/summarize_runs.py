@@ -331,6 +331,103 @@ def render_comparison_markdown(payload: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_summary_markdown(
+    output_dir: Path,
+    benchmarks: Sequence[str] = DEFAULT_BENCHMARKS,
+) -> str:
+    """Aggregate all ``{output_dir}/*/summary.json`` files into a unified Markdown table."""
+    run_summaries: list[dict[str, Any]] = []
+    if output_dir.exists():
+        for path in sorted(output_dir.glob("*/summary.json")):
+            data = _read_json(path)
+            if data is not None:
+                run_summaries.append(data)
+
+    preferred_order = {
+        "base_0shot": 0,
+        "base_4shot": 1,
+        "sft": 2,
+        "dft": 3,
+        "dft_bridge": 4,
+        "set_nll": 5,
+        "norm_sft": 6,
+    }
+    run_summaries.sort(
+        key=lambda r: (
+            preferred_order.get(str(r.get("run_name") or ""), 99),
+            str(r.get("run_name") or ""),
+        )
+    )
+
+    present_benchmarks = [
+        b
+        for b in benchmarks
+        if any(
+            isinstance(r.get("benchmarks"), dict) and b in r["benchmarks"]
+            for r in run_summaries
+        )
+    ]
+    if not present_benchmarks:
+        present_benchmarks = list(benchmarks)
+
+    headers = ["Run", "Mode"]
+    for b in present_benchmarks:
+        headers.append(f"{b} (strict / lenient / boxed)")
+    headers.append("Mean Gen Tokens")
+
+    lines = [
+        "# Benchmark Evaluation Summary",
+        "",
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(["---"] * len(headers)) + " |",
+    ]
+
+    for run in run_summaries:
+        run_name = str(run.get("run_name") or "unknown")
+        shot_mode = "4-shot" if run.get("few_shot") else "0-shot"
+        b_map = run.get("benchmarks", {})
+        if not isinstance(b_map, dict):
+            b_map = {}
+        row_cells = [run_name, shot_mode]
+        tok_vals: list[float] = []
+        for b in present_benchmarks:
+            if b in b_map and isinstance(b_map[b], dict):
+                m = b_map[b]
+                n_s = int(m.get("n_samples") or 1)
+                boxed_rate = float(
+                    m.get("boxed_valid_rate")
+                    if m.get("boxed_valid_rate") is not None
+                    else (m.get("xml_valid_rate") or 0.0)
+                )
+                strict_val = float(m.get("strict_acc") or 0.0)
+                lenient_val = float(m.get("lenient_acc") or 0.0)
+                cell = (
+                    f"{100.0 * strict_val:.1f}% / "
+                    f"{100.0 * lenient_val:.1f}% / "
+                    f"{100.0 * boxed_rate:.1f}%"
+                )
+                if n_s > 1:
+                    pass_k = m.get("pass_at_k")
+                    if pass_k is None:
+                        pass_k = m.get("pass_at_k_strict")
+                    if pass_k is not None:
+                        cell += f" (avg@{n_s}, pass@{n_s}={100.0 * float(pass_k):.1f}%)"
+                    else:
+                        cell += f" @{n_s}"
+                row_cells.append(cell)
+                tok_vals.append(float(m.get("mean_gen_tokens", 0.0)))
+            else:
+                row_cells.append("—")
+        mean_toks = sum(tok_vals) / len(tok_vals) if tok_vals else 0.0
+        row_cells.append(f"{mean_toks:.1f}")
+        lines.append("| " + " | ".join(row_cells) + " |")
+
+    markdown = "\n".join(lines) + "\n"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(output_dir / "summary.md", markdown)
+    return markdown
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     """Atomically write UTF-8 text via a sibling temp file + ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)

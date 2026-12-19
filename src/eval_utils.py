@@ -9,17 +9,78 @@ from typing import Any, Mapping, Sequence
 from math_verify import parse as mv_parse
 from math_verify import verify as mv_verify
 
-from src.data import extract_last_boxed
+from src.data import _is_escaped, extract_last_boxed
 
 MMLU_CHOICE_LETTERS = "ABCDEFGHIJ"
 
 _THIN_SPACE_THOUSANDS_RE = re.compile(r"(?<=\d)\\,(?=\d{3}\b)")
 
 _STRICT_MMLU_CHOICE_RE = re.compile(
-    r"^\s*(?:option\s+|choice\s+|answer\s*[:\-]?\s*)?\(?([A-Ja-j])\)?\.?\s*$",
+    r"^\s*(?:(?:option|choice|answer)(?:\s*[:\-]\s*|\s+))?(?:\(\s*([A-Ja-j])\s*\)|([A-Ja-j])\s*\)?)\.?\s*$",
     flags=re.IGNORECASE,
 )
-_LEADING_MMLU_CHOICE_RE = re.compile(r"^\s*\(?([A-J])\)[\s\.:]")
+_LEADING_MMLU_CHOICE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?i:option|choice|answer)(?:\s*[:\-]\s*|\s+)(?:\(\s*([A-J])\s*\)|([A-J])(?:\s*\)|:(?=\s)))"
+    r"|(?:\(\s*([A-J])\s*\)|([A-J])\s*\))"
+    r")(?P<tail>.*)$"
+)
+_LEADING_TAIL_VALID_BOUNDARY_RE = re.compile(r"^(?:[\s\.:\\]|$)")
+_LEADING_TAIL_REJECT_MATH_OR_COMPOUND_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:(?:and|or)\b|[,;])\s*(?:(?:option|choice)\s+)?\(?\s*[A-J]\s*\)?"
+    r"|\(\s*[A-J]\s*\)"
+    r"|[=*/^_<>|&;]"
+    r"|[+\-](?:\s+\d|\s*(?:\(|[A-Za-z\\]))"
+    r"|\\(?:times|cdot|cap|cup|subset|subseteq|supset|supseteq|in|notin|equiv|neq|le|ge|leq|geq|to|iff|implies|land|lor|wedge|vee|oplus|otimes|pm|mp|div|approx|sim|simeq|cong|propto|rightarrow|leftarrow|leftrightarrow|Rightarrow|Leftarrow|Leftrightarrow|circ|setminus|parallel|perp)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_LATEX_TEXT_WRAPPERS: frozenset[str] = frozenset(
+    {
+        "text",
+        "textbf",
+        "textit",
+        "textrm",
+        "textsf",
+        "texttt",
+        "textup",
+        "textnormal",
+        "mathrm",
+        "mathbf",
+        "mathit",
+        "mathsf",
+        "mathtt",
+        "operatorname",
+        "mbox",
+        "hbox",
+        "emph",
+        "underline",
+        "boldsymbol",
+        "bm",
+        "bf",
+        "rm",
+        "it",
+        "sf",
+        "tt",
+    }
+)
+_LATEX_DELIM_SIZE_RE = re.compile(
+    r"(?<!\\)((?:\\\\)*)\\(?:left|right|[Bb]igg?[lr]?)\s*([()])"
+)
+_LATEX_SPACING_RE = re.compile(
+    r"(?<!\\)((?:\\\\)*)(?:\\[,;:! ]|\\(?:quad|qquad|enspace|thinspace)\b)"
+)
+_LATEX_FONT_SWITCH_RE = re.compile(
+    r"(?<!\\)((?:\\\\)*)\\(?:bf|rm|it|sf|tt|sc|sl|normalfont|bfseries|rmfamily|displaystyle|textstyle)\b(?!\s*\{)"
+)
+_LATEX_GROUP_FONT_SWITCH_RE = re.compile(
+    r"\{\s*\\(?:bf|rm|it|sf|tt|sc|sl|normalfont|bfseries|rmfamily|displaystyle|textstyle)\b(?!\s*\{)\s*"
+)
+_LATEX_INLINE_MATH_CHOICE_RE = re.compile(
+    r"(?<!\\)((?:\\\\)*)\$([^$\\]+)\$"
+)
+_LATEX_CMD_START_RE = re.compile(r"\\([A-Za-z]+)\*?\s*\{")
 _EXPLICIT_MMLU_PATTERNS = (
     re.compile(
         r"(?:the\s+(?:correct\s+)?answer\s+is|final\s+answer\s*(?:is|:)|answer\s*:|correct\s+option\s*(?:is|:)|correct\s+choice\s*(?:is|:))\s*\(?([A-Ja-j])\)?(?:\b|[.\)\s]|$)",
@@ -203,6 +264,197 @@ def format_mmlu_pro_question(question: str, options: Sequence[str]) -> str:
     return "\n".join(lines)
 
 
+def _build_matching_brace_map(text: str) -> dict[int, int]:
+    """Map each opening ``{`` index to its matching closing ``}`` in a single O(N) pass."""
+    stack: list[int] = []
+    pairs: dict[int, int] = {}
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "{":
+            stack.append(i)
+        elif ch == "}" and stack:
+            pairs[stack.pop()] = i
+        i += 1
+    return pairs
+
+
+def _strip_outer_math_delimiters(text: str) -> str:
+    """Strip one layer of math delimiters only when they wrap the entire string."""
+    s = text.strip()
+    if len(s) >= 4 and s.startswith("$$") and s.endswith("$$") and not _is_escaped(s, len(s) - 2):
+        inner = s[2:-2]
+        has_inner_delim = False
+        idx = 0
+        while True:
+            pos = inner.find("$$", idx)
+            if pos == -1:
+                break
+            if not _is_escaped(inner, pos):
+                has_inner_delim = True
+                break
+            idx = pos + 1
+        if not has_inner_delim:
+            return inner.strip()
+
+    if len(s) >= 2 and s.startswith("$") and s.endswith("$") and not _is_escaped(s, len(s) - 1):
+        inner = s[1:-1]
+        has_inner_dollar = any(
+            inner[i] == "$" and not _is_escaped(inner, i) for i in range(len(inner))
+        )
+        if not has_inner_dollar:
+            return inner.strip()
+
+    if len(s) >= 4 and s.startswith(r"\(") and s.endswith(r"\)") and not _is_escaped(s, len(s) - 2):
+        inner = s[2:-2]
+        if r"\)" not in inner:
+            return inner.strip()
+
+    if len(s) >= 4 and s.startswith(r"\[") and s.endswith(r"\]") and not _is_escaped(s, len(s) - 2):
+        inner = s[2:-2]
+        if r"\]" not in inner:
+            return inner.strip()
+
+    return s
+
+
+def _strip_outer_markdown_wrappers(text: str) -> str:
+    """Strip one layer of matching ``**...**``, ``__...__``, or `` `...` `` wrapping the whole string."""
+    s = text.strip()
+    for delim in ("**", "__", "`"):
+        dlen = len(delim)
+        if len(s) > 2 * dlen and s.startswith(delim) and s.endswith(delim):
+            inner = s[dlen:-dlen]
+            if delim not in inner:
+                return inner.strip()
+    return s
+
+
+def _unwrap_font_switch_groups_once(text: str, pairs: Mapping[int, int]) -> str:
+    """Unwrap balanced ``{\\bf ...}`` / ``{\\rm ...}`` groups in O(N) time."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _LATEX_GROUP_FONT_SWITCH_RE.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        brace_open = match.start()
+        if _is_escaped(text, brace_open):
+            out.append(text[pos : match.end()])
+            pos = match.end()
+            continue
+        brace_close = pairs.get(brace_open)
+        if brace_close is None:
+            out.append(text[pos : match.end()])
+            pos = match.end()
+            continue
+        out.append(text[pos:brace_open])
+        out.append(text[match.end() : brace_close])
+        pos = brace_close + 1
+    return "".join(out)
+
+
+def _unwrap_latex_commands_once(text: str, pairs: Mapping[int, int]) -> str:
+    """Unwrap one pass of balanced ``\\text{...}`` / ``\\mathrm{...}`` wrappers in O(N) time."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _LATEX_CMD_START_RE.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        cmd_start = match.start()
+        cmd_name = match.group(1)
+        brace_open = match.end() - 1
+        if _is_escaped(text, cmd_start) or cmd_name not in _LATEX_TEXT_WRAPPERS:
+            out.append(text[pos : match.end()])
+            pos = match.end()
+            continue
+        brace_close = pairs.get(brace_open)
+        if brace_close is None:
+            out.append(text[pos : match.end()])
+            pos = match.end()
+            continue
+        out.append(text[pos:cmd_start])
+        out.append(text[brace_open + 1 : brace_close])
+        pos = brace_close + 1
+    return "".join(out)
+
+
+def _unwrap_latex_mmlu_text(
+    text: str,
+    *,
+    max_passes: int = 16,
+    strip_inline_math: bool = False,
+) -> str:
+    """Normalize LaTeX text/font/math wrappers around MMLU-Pro option letters.
+
+    Examples:
+        ``\\text{E}`` -> ``E``
+        ``\\textbf{\\text{(B)}}`` -> ``(B)``
+        ``\\text{G) } \\$4.10`` -> ``G) \\$4.10``
+        ``\\text{C) Formal}`` -> ``C) Formal``
+        ``{\\bf H}`` -> ``H``
+    """
+    s = " ".join(text.strip().split())
+    for _ in range(max_passes):
+        prev = s
+        s = _strip_outer_math_delimiters(s)
+        s = _strip_outer_markdown_wrappers(s)
+        if strip_inline_math:
+            s = _LATEX_INLINE_MATH_CHOICE_RE.sub(r"\1\2", s)
+        s = _LATEX_DELIM_SIZE_RE.sub(r"\1\2", s)
+        s = _LATEX_SPACING_RE.sub(r"\1 ", s)
+        if "{" in s and "\\" in s:
+            pairs = _build_matching_brace_map(s)
+            s = _unwrap_font_switch_groups_once(s, pairs)
+        s = _LATEX_FONT_SWITCH_RE.sub(r"\1 ", s)
+        pairs = _build_matching_brace_map(s)
+        s = _unwrap_latex_commands_once(s, pairs)
+        s = s.strip()
+        if s.startswith("{"):
+            outer_pairs = _build_matching_brace_map(s)
+            if outer_pairs.get(0) == len(s) - 1:
+                s = s[1:-1].strip()
+        s = " ".join(s.split())
+        if s == prev:
+            break
+    return s
+
+
+def _match_leading_mmlu_choice(text: str, valid_letters: set[str]) -> str | None:
+    """Match a leading MMLU-Pro option label while rejecting math/compound expressions."""
+    m_lead = _LEADING_MMLU_CHOICE_RE.match(text)
+    if m_lead is None:
+        return None
+    tail = m_lead.group("tail")
+    if not _LEADING_TAIL_VALID_BOUNDARY_RE.match(tail):
+        return None
+    if _LEADING_TAIL_REJECT_MATH_OR_COMPOUND_RE.match(tail):
+        return None
+    cand_raw = m_lead.group(1) or m_lead.group(2) or m_lead.group(3) or m_lead.group(4)
+    if cand_raw is None:
+        return None
+    cand = cand_raw.upper()
+    return cand if cand in valid_letters else None
+
+
+def _validate_mmlu_num_options(num_options: int) -> int:
+    if not _is_strict_int(num_options) or not (1 <= num_options <= len(MMLU_CHOICE_LETTERS)):
+        raise ValueError(
+            f"num_options must be an integer in [1, {len(MMLU_CHOICE_LETTERS)}], "
+            f"got {num_options!r}."
+        )
+    return int(num_options)
+
+
 def extract_mmlu_choice(
     text: str | None,
     num_options: int = len(MMLU_CHOICE_LETTERS),
@@ -210,40 +462,43 @@ def extract_mmlu_choice(
     strict: bool = False,
 ) -> str | None:
     """Extract a multiple-choice option letter (``A``-``J``) from ``text``."""
+    n_opts = _validate_mmlu_num_options(num_options)
     if not text or not text.strip():
         return None
-    valid_letters = set(MMLU_CHOICE_LETTERS[:num_options])
+    valid_letters = set(MMLU_CHOICE_LETTERS[:n_opts])
     cleaned = text.strip()
 
     boxed = extract_last_boxed(cleaned)
-    if boxed is not None:
-        letter = extract_mmlu_choice(boxed, num_options=num_options, strict=strict)
+    if boxed is not None and boxed != cleaned:
+        letter = extract_mmlu_choice(boxed, num_options=n_opts, strict=strict)
+        if strict:
+            return letter
         if letter is not None:
             return letter
 
-    m_strict = _STRICT_MMLU_CHOICE_RE.match(cleaned)
-    if m_strict is not None:
-        cand = m_strict.group(1).upper()
-        if cand in valid_letters:
-            return cand
+    unwrapped = _unwrap_latex_mmlu_text(cleaned, strip_inline_math=strict)
 
-    m_lead = _LEADING_MMLU_CHOICE_RE.match(cleaned)
-    if m_lead is not None:
-        cand = m_lead.group(1).upper()
+    m_strict = _STRICT_MMLU_CHOICE_RE.match(unwrapped)
+    if m_strict is not None:
+        cand = (m_strict.group(1) or m_strict.group(2)).upper()
         if cand in valid_letters:
             return cand
 
     if strict:
-        return None
+        return _match_leading_mmlu_choice(unwrapped, valid_letters)
 
     for pattern in _EXPLICIT_MMLU_PATTERNS:
-        matches = pattern.findall(cleaned)
+        matches = pattern.findall(unwrapped)
         for cand_raw in reversed(matches):
             cand = cand_raw.upper()
             if cand in valid_letters:
                 return cand
 
-    standalone = _STANDALONE_MMLU_LETTER_RE.findall(cleaned)
+    lead_cand = _match_leading_mmlu_choice(unwrapped, valid_letters)
+    if lead_cand is not None:
+        return lead_cand
+
+    standalone = _STANDALONE_MMLU_LETTER_RE.findall(unwrapped)
     for cand in reversed(standalone):
         if cand in valid_letters:
             return cand
@@ -258,11 +513,12 @@ def grade_mmlu_pro_response(
     num_gen_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Grade an MMLU-Pro response with strict ``\\boxed{...}`` letter match and lenient extraction."""
+    n_opts = _validate_mmlu_num_options(num_options)
     gold = gold_letter.strip().upper()
     boxed_content = extract_last_boxed(response)
     boxed_valid = boxed_content is not None
     strict_pred = (
-        extract_mmlu_choice(boxed_content, num_options=num_options, strict=True)
+        extract_mmlu_choice(boxed_content, num_options=n_opts, strict=True)
         if boxed_valid
         else None
     )
@@ -271,7 +527,7 @@ def grade_mmlu_pro_response(
     lenient_pred = (
         strict_pred
         if strict_pred is not None
-        else extract_mmlu_choice(response, num_options=num_options, strict=False)
+        else extract_mmlu_choice(response, num_options=n_opts, strict=False)
     )
     lenient_correct = bool(lenient_pred == gold)
 
