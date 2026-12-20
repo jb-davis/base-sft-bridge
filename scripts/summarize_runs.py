@@ -34,7 +34,12 @@ _ARM_PRIORITY: dict[str, int] = {
     "set_nll_fs_blind": 5,
     "set_nll_fs_priv": 6,
     "set_nll_fs_overlap": 7,
-    "norm_sft_fs_overlap": 9,
+    "set_kd_fs_blind": 9,
+    "set_kd_fs_priv": 10,
+    "set_kd_fs_overlap": 11,
+    "norm_sft_fs_blind": 13,
+    "norm_sft_fs_priv": 14,
+    "norm_sft_fs_overlap": 15,
 }
 
 
@@ -43,9 +48,11 @@ def _arm_sort_key(arm_name: str) -> tuple[int, str]:
         return (_ARM_PRIORITY[arm_name], arm_name)
     if arm_name.startswith("set_nll"):
         return (8, arm_name)
+    if arm_name.startswith("set_kd"):
+        return (12, arm_name)
     if arm_name.startswith("norm_sft"):
-        return (10, arm_name)
-    return (11, arm_name)
+        return (16, arm_name)
+    return (17, arm_name)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -125,10 +132,25 @@ def _load_train_diagnostics(arm_dir: Path) -> dict[str, Any] | None:
         "tau_rel": _as_optional_float(
             (set_diag or {}).get("tau_rel", (train_cfg or {}).get("tau_rel"))
         ),
+        "tau_y": _as_optional_float(
+            (set_diag or {}).get("tau_y", (train_cfg or {}).get("tau_y"))
+        ),
+        "alpha_y": _as_optional_float(
+            (set_diag or {}).get("alpha_y", (train_cfg or {}).get("alpha_y"))
+        ),
         "k_max": (set_diag or {}).get("k_max", (train_cfg or {}).get("k_max")),
         "mean_set_size": mean_set_size,
         "singleton_frac": singleton_frac,
+        "support_gated_frac": _as_optional_float((set_diag or {}).get("support_gated_frac")),
+        "dominance_gated_frac": _as_optional_float((set_diag or {}).get("dominance_gated_frac")),
+        "any_gated_frac": _as_optional_float((set_diag or {}).get("any_gated_frac")),
+        "gold_dominated_open_frac": _as_optional_float(
+            (set_diag or {}).get("gold_dominated_open_frac")
+        ),
+        "eos_forced_frac": _as_optional_float((set_diag or {}).get("eos_forced_frac")),
         "final_alt_mass_share": final_alt_mass_share,
+        "final_kl_set": _as_optional_float((last_row or {}).get("kl_set")),
+        "final_q_entropy": _as_optional_float((last_row or {}).get("mean_q_entropy")),
         "final_loss": _as_optional_float((last_row or {}).get("loss")),
         "final_step": (last_row or {}).get("step"),
     }
@@ -343,21 +365,7 @@ def render_summary_markdown(
             if data is not None:
                 run_summaries.append(data)
 
-    preferred_order = {
-        "base_0shot": 0,
-        "base_4shot": 1,
-        "sft": 2,
-        "dft": 3,
-        "dft_bridge": 4,
-        "set_nll": 5,
-        "norm_sft": 6,
-    }
-    run_summaries.sort(
-        key=lambda r: (
-            preferred_order.get(str(r.get("run_name") or ""), 99),
-            str(r.get("run_name") or ""),
-        )
-    )
+    run_summaries.sort(key=lambda r: _arm_sort_key(str(r.get("run_name") or "")))
 
     present_benchmarks = [
         b

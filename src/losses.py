@@ -1,4 +1,4 @@
-"""Weighted SFT/DFT/DFT-Bridge and Token Set-NLL / Norm-Matched SFT losses."""
+"""Weighted SFT/DFT/DFT-Bridge and Token Set-NLL / Set-KD / Norm-Matched SFT losses."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from src.sets import materialize_token_sets
 
 VALID_LOSS_MODES = frozenset({"sft", "dft", "dft_bridge"})
-VALID_SET_LOSS_MODES = frozenset({"set_nll", "norm_sft"})
+VALID_SET_LOSS_MODES = frozenset({"set_nll", "norm_sft", "set_kd"})
 
 
 def compute_weighted_sft_loss(
@@ -94,12 +94,13 @@ def compute_set_loss(
     labels: torch.Tensor,
     s_ids: torch.Tensor,
     mode: str = "set_nll",
+    s_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute Token Set-NLL or Norm-Matched SFT loss over candidate token sets.
+    """Compute Token Set-NLL, Truncated Set-KD, or Norm-Matched SFT loss over candidate sets.
 
     Uses the exact same next-token shift (``logits[:, :-1]``, ``labels[:, 1:]``,
-    ``s_ids[:, 1:]``) and valid-token normalization (``mask.sum().clamp(min=1)``)
-    as :func:`compute_weighted_sft_loss`.
+    ``s_ids[:, 1:]``, ``s_weights[:, 1:]``) and valid-token normalization
+    (``mask.sum().clamp(min=1)``) as :func:`compute_weighted_sft_loss`.
 
     Valid positions are flattened BEFORE calling ``logsumexp`` in ``float32`` so
     ``-100`` prompt/pad rows with all ``-1`` set entries never produce ``-inf * 0 = NaN``
@@ -107,6 +108,7 @@ def compute_set_loss(
 
     Modes:
     - ``"set_nll"``:  ``-log sum_{u in S_t} p_t(u)``
+    - ``"set_kd"``:   ``-sum_{u in S_t} q_t(u) log p_t(u)`` with frozen teacher weights ``q_t``
     - ``"norm_sft"``: ``-stop_grad((1 - M_t) / max(1 - p_t(y*_t), 1e-8)) * log p_t(y*_t)``
     """
     if mode not in VALID_SET_LOSS_MODES:
@@ -126,6 +128,21 @@ def compute_set_loss(
         )
     if s_ids.shape[-1] < 1:
         raise ValueError(f"Expected s_ids last dimension >= 1, got {s_ids.shape[-1]}.")
+    if mode == "set_kd":
+        if s_weights is None:
+            raise ValueError("s_weights must be provided when mode='set_kd'.")
+        if not s_weights.is_floating_point():
+            raise ValueError(
+                f"Expected floating-point s_weights for mode='set_kd', got dtype={s_weights.dtype}."
+            )
+        if s_weights.shape != s_ids.shape:
+            raise ValueError(
+                f"Expected s_weights with shape {tuple(s_ids.shape)}, got {tuple(s_weights.shape)}."
+            )
+    elif s_weights is not None:
+        raise ValueError(
+            f"s_weights is only supported when mode='set_kd', got mode={mode!r}."
+        )
 
     shift_logits = logits[:, :-1, :]
     shift_labels = labels[:, 1:]
@@ -136,7 +153,7 @@ def compute_set_loss(
 
     if n_valid == 0:
         zero_loss = shift_logits.float().sum() * 0.0
-        return zero_loss, {
+        zero_metrics: dict[str, float] = {
             "loss": 0.0,
             "nll_unweighted": 0.0,
             "mean_M_t": 0.0,
@@ -145,6 +162,10 @@ def compute_set_loss(
             "mean_set_size": 0.0,
             "singleton_frac": 0.0,
         }
+        if mode == "set_kd":
+            zero_metrics["kl_set"] = 0.0
+            zero_metrics["mean_q_entropy"] = 0.0
+        return zero_loss, zero_metrics
 
     # Flatten strictly to valid positions in float32 before logsumexp to prevent NaN grads.
     valid_logits = shift_logits[valid_mask].float()
@@ -175,19 +196,62 @@ def compute_set_loss(
     log_probs = F.log_softmax(valid_logits, dim=-1)
     safe_s_ids = valid_s_ids.clamp(min=0)
     gathered_logp = log_probs.gather(-1, safe_s_ids)
-    masked_logp = gathered_logp.masked_fill(valid_s_ids < 0, float("-inf"))
-
-    log_m_t = torch.logsumexp(masked_logp, dim=-1)
     log_p_y = gathered_logp[:, 0]
     set_sizes = (valid_s_ids >= 0).sum(dim=-1)
 
+    w_norm_kd: torch.Tensor | None = None
     if mode == "set_nll":
+        masked_logp = gathered_logp.masked_fill(valid_s_ids < 0, float("-inf"))
+        log_m_t = torch.logsumexp(masked_logp, dim=-1)
         per_token_loss = -log_m_t
+    elif mode == "set_kd":
+        assert s_weights is not None
+        shift_s_weights = s_weights[:, 1:, :]
+        valid_w_raw = (
+            shift_s_weights[valid_mask.to(shift_s_weights.device)]
+            .to(device=valid_logits.device, dtype=torch.float32)
+            .detach()
+        )
+        pad_slots = valid_s_ids < 0
+        row_sums = valid_w_raw.sum(dim=-1)
+        bad_nonfinite, bad_neg, bad_pad, bad_sum = torch.stack(
+            [
+                ~torch.isfinite(valid_w_raw).all(),
+                (valid_w_raw < 0.0).any(),
+                (pad_slots & (valid_w_raw != 0.0)).any(),
+                ((row_sums - 1.0).abs() > 2e-2).any(),
+            ]
+        ).tolist()
+        if bad_nonfinite:
+            raise ValueError("s_weights contains non-finite values on valid target tokens.")
+        if bad_neg:
+            raise ValueError("s_weights contains negative values on valid target tokens.")
+        if bad_pad:
+            raise ValueError("s_weights must be 0.0 on all padded (-1) candidate slots.")
+        if bad_sum:
+            raise ValueError(
+                "s_weights rows on valid target tokens must sum to 1.0 within atol=2e-2."
+            )
+        w_norm_kd = valid_w_raw / row_sums.unsqueeze(-1).clamp_min(1e-12)
+        w_norm_kd = torch.where(valid_s_ids >= 0, w_norm_kd, torch.zeros_like(w_norm_kd))
+
+        active = (valid_s_ids >= 0) & (w_norm_kd > 0.0)
+        per_token_loss = -torch.where(
+            active,
+            w_norm_kd * gathered_logp,
+            torch.zeros_like(gathered_logp),
+        ).sum(dim=-1)
+        with torch.no_grad():
+            masked_logp_det = gathered_logp.detach().masked_fill(pad_slots, float("-inf"))
+            log_m_t = torch.logsumexp(masked_logp_det, dim=-1)
     else:  # mode == "norm_sft"
-        m_t_det = log_m_t.exp().detach()
-        p_y_det = log_p_y.exp().detach()
-        w_norm = ((1.0 - m_t_det) / (1.0 - p_y_det).clamp(min=1e-8)).clamp(min=0.0)
-        w_norm = torch.where(set_sizes == 1, torch.ones_like(w_norm), w_norm).detach()
+        with torch.no_grad():
+            masked_logp_det = gathered_logp.detach().masked_fill(valid_s_ids < 0, float("-inf"))
+            log_m_t = torch.logsumexp(masked_logp_det, dim=-1)
+            m_t_det = log_m_t.exp()
+            p_y_det = log_p_y.detach().exp()
+            w_norm = ((1.0 - m_t_det) / (1.0 - p_y_det).clamp(min=1e-8)).clamp(min=0.0)
+            w_norm = torch.where(set_sizes == 1, torch.ones_like(w_norm), w_norm)
         per_token_loss = -w_norm * log_p_y
 
     loss = per_token_loss.sum() / float(max(n_valid, 1))
@@ -200,18 +264,23 @@ def compute_set_loss(
         alt_mass_share_t = (
             -torch.expm1((log_p_y - log_m_t).clamp(max=0.0))
         ).clamp(min=0.0, max=1.0)
-        vals = torch.stack(
-            [
-                loss.detach(),
-                (-log_p_y).mean(),
-                m_t.mean(),
-                p_y.mean(),
-                alt_mass_share_t.mean(),
-                set_sizes_f.mean(),
-                (set_sizes == 1).float().mean(),
-            ]
-        ).tolist()
-        metrics = {
+        stat_tensors = [
+            loss.detach(),
+            (-log_p_y).mean(),
+            m_t.mean(),
+            p_y.mean(),
+            alt_mass_share_t.mean(),
+            set_sizes_f.mean(),
+            (set_sizes == 1).float().mean(),
+        ]
+        if mode == "set_kd":
+            assert w_norm_kd is not None
+            q_entropy_t = torch.special.entr(w_norm_kd).sum(dim=-1)
+            kl_set_t = (per_token_loss.detach() - q_entropy_t).clamp(min=0.0)
+            stat_tensors.extend([kl_set_t.mean(), q_entropy_t.mean()])
+
+        vals = torch.stack(stat_tensors).tolist()
+        metrics: dict[str, float] = {
             "loss": float(vals[0]),
             "nll_unweighted": float(vals[1]),
             "mean_M_t": float(vals[2]),
@@ -220,6 +289,9 @@ def compute_set_loss(
             "mean_set_size": float(vals[5]),
             "singleton_frac": float(vals[6]),
         }
+        if mode == "set_kd":
+            metrics["kl_set"] = float(vals[7])
+            metrics["mean_q_entropy"] = float(vals[8])
 
     return loss, metrics
 

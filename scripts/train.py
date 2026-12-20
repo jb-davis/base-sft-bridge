@@ -1,4 +1,4 @@
-"""Full-parameter bfloat16 AdamW trainer for SFT, DFT, DFT-Bridge, Set-NLL, and Norm-SFT."""
+"""Full-parameter bfloat16 AdamW trainer for SFT, DFT, DFT-Bridge, Set-NLL, Set-KD, and Norm-SFT."""
 
 from __future__ import annotations
 
@@ -30,9 +30,9 @@ from src.losses import (
     compute_set_loss,
     compute_weighted_sft_loss,
 )
-from src.sets import materialize_token_sets
+from src.sets import materialize_token_sets_with_stats
 
-ALL_TRAIN_MODES: tuple[str, ...] = ("sft", "dft", "dft_bridge", "set_nll", "norm_sft")
+ALL_TRAIN_MODES: tuple[str, ...] = ("sft", "dft", "dft_bridge", "set_nll", "set_kd", "norm_sft")
 assert set(ALL_TRAIN_MODES) == (VALID_LOSS_MODES | VALID_SET_LOSS_MODES)
 SET_SOURCES: tuple[str, ...] = ("fs_blind", "fs_priv", "fs_overlap")
 
@@ -89,17 +89,19 @@ def prepare_training_records(
     tau_abs: float = 0.05,
     tau_rel: float = 0.25,
     k_max: int = 8,
+    tau_y: float = 0.0,
+    alpha_y: float = 0.0,
     chunk_size: int = 512,
     force_singleton_ids: Sequence[int] | None = None,
 ) -> tuple[list[dict[str, torch.Tensor]], dict[str, Any] | None]:
     """Validate cache schema for ``mode`` and materialize per-example ``target_s_ids`` once.
 
     Supports both ``scripts/cache_sets.py`` and legacy ``scripts/cache_q0.py`` caches:
-    - ``set_nll`` / ``norm_sft``: requires ``set_source`` candidate dicts (or pre-materialized
-      ``target_s_ids`` matching ``k_max``), materializes ``[T_target, k_max]`` ``int32`` sets
-      in bounded chunks (``chunk_size`` records at a time) to keep peak CPU RAM low, and
-      returns global set diagnostics (``set_source``, ``tau_abs``, ``tau_rel``, ``k_max``,
-      ``mean_set_size``, ``singleton_frac``).
+    - ``set_nll`` / ``set_kd`` / ``norm_sft``: requires ``set_source`` candidate dicts (or
+      pre-materialized ``target_s_ids`` matching ``k_max``, plus ``target_s_weights`` for
+      ``set_kd``), materializes ``[T_target, k_max]`` ``int32`` sets (and ``bfloat16``
+      teacher weights for ``set_kd``) in bounded chunks to keep peak CPU RAM low, and
+      returns global set & gating diagnostics.
     - ``dft_bridge``: requires ``q0_probs`` on every record.
     - ``sft`` / ``dft``: accepts either cache format (preserving ``q0_probs`` when present
       uniformly on all records).
@@ -116,6 +118,12 @@ def prepare_training_records(
             raise ValueError(f"k_max must be >= 1, got {k_max}.")
         if chunk_size < 1:
             raise ValueError(f"chunk_size must be >= 1, got {chunk_size}.")
+        if isinstance(tau_y, bool) or not math.isfinite(float(tau_y)) or not (0.0 <= float(tau_y) <= 1.0):
+            raise ValueError(f"tau_y must be a finite float in [0.0, 1.0], got {tau_y!r}.")
+        if isinstance(alpha_y, bool) or not math.isfinite(float(alpha_y)) or float(alpha_y) < 0.0:
+            raise ValueError(f"alpha_y must be a finite float >= 0.0, got {alpha_y!r}.")
+
+        forced_clean = sorted({int(x) for x in (force_singleton_ids or []) if int(x) >= 0})
 
         if not records:
             return [], {
@@ -123,8 +131,16 @@ def prepare_training_records(
                 "tau_abs": float(tau_abs),
                 "tau_rel": float(tau_rel),
                 "k_max": int(k_max),
+                "tau_y": float(tau_y),
+                "alpha_y": float(alpha_y),
+                "force_singleton_ids": forced_clean,
                 "mean_set_size": 0.0,
                 "singleton_frac": 0.0,
+                "support_gated_frac": 0.0,
+                "dominance_gated_frac": 0.0,
+                "any_gated_frac": 0.0,
+                "gold_dominated_open_frac": 0.0,
+                "eos_forced_frac": 0.0,
                 "total_target_tokens": 0,
             }
 
@@ -136,10 +152,21 @@ def prepare_training_records(
         # Use pre-materialized target_s_ids only when raw source dicts are absent and
         # all records supply valid target_s_ids matching k_max.
         if has_any_pre and not has_all_raw:
+            if float(tau_y) > 0.0 or float(alpha_y) > 0.0:
+                raise ValueError(
+                    "Cannot apply tau_y/alpha_y gating to pre-materialized target_s_ids "
+                    "without raw candidate source dicts and q0_probs."
+                )
+            forced_tensor = (
+                torch.tensor(forced_clean, dtype=torch.int32) if forced_clean else None
+            )
             prepared_pre: list[dict[str, torch.Tensor]] = []
             total_tokens = 0
             total_size = 0
             total_singletons = 0
+            total_eos_forced = 0
+            total_open = 0
+            total_gold_dom_open = 0
             for idx, rec in enumerate(records):
                 p_ids, t_ids = _validate_base_record_tensors(rec, idx)
                 s_raw = rec.get("target_s_ids")
@@ -147,7 +174,7 @@ def prepare_training_records(
                     raise ValueError(
                         f"Record {idx} is missing a valid Tensor for 'target_s_ids'."
                     )
-                s_ids = s_raw.to(dtype=torch.int32)
+                s_ids = s_raw.to(dtype=torch.int32).clone()
                 if s_ids.ndim != 2 or s_ids.shape[0] != t_ids.numel():
                     raise ValueError(
                         f"Record {idx} target_s_ids shape {tuple(s_ids.shape)} does not match "
@@ -162,40 +189,110 @@ def prepare_training_records(
                         f"Record {idx} pre-materialized target_s_ids width {s_ids.shape[1]} "
                         f"does not match requested k_max={k_max}."
                     )
+                is_forced: torch.Tensor | None = None
+                if forced_tensor is not None:
+                    is_forced = torch.isin(
+                        t_ids.to(device=s_ids.device, dtype=torch.int32),
+                        forced_tensor.to(device=s_ids.device),
+                    )
+                    total_eos_forced += int(is_forced.sum().item())
+                    if s_ids.shape[1] > 1 and bool(is_forced.any().item()):
+                        s_ids[is_forced, 1:] = -1
+
+                item_pre: dict[str, torch.Tensor] = {
+                    "prompt_zs_ids": p_ids,
+                    "target_ids": t_ids,
+                    "target_s_ids": s_ids,
+                }
+                if mode == "set_kd":
+                    w_raw = rec.get("target_s_weights")
+                    if (
+                        not isinstance(w_raw, torch.Tensor)
+                        or not w_raw.is_floating_point()
+                        or w_raw.shape != s_ids.shape
+                    ):
+                        raise ValueError(
+                            f"Mode 'set_kd' with pre-materialized records requires floating-point "
+                            f"'target_s_weights' matching shape {tuple(s_ids.shape)} on record {idx}."
+                        )
+                    w_bf16 = w_raw.to(dtype=torch.bfloat16).clone()
+                    if is_forced is not None and bool(is_forced.any().item()):
+                        w_bf16[is_forced] = 0.0
+                        w_bf16[is_forced, 0] = 1.0
+                    item_pre["target_s_weights"] = w_bf16
+                    if s_ids.shape[1] > 1:
+                        open_mask = (s_ids >= 0).sum(dim=-1) > 1
+                        total_open += int(open_mask.sum().item())
+                        w_f = w_bf16.float()
+                        alt_max_w = torch.where(
+                            s_ids[:, 1:] >= 0, w_f[:, 1:], torch.zeros_like(w_f[:, 1:])
+                        ).amax(dim=-1)
+                        total_gold_dom_open += int((open_mask & (w_f[:, 0] < alt_max_w)).sum().item())
+
                 sizes = (s_ids >= 0).sum(dim=-1)
                 total_tokens += int(sizes.numel())
                 total_size += int(sizes.sum().item())
                 total_singletons += int((sizes == 1).sum().item())
-                prepared_pre.append(
-                    {
-                        "prompt_zs_ids": p_ids,
-                        "target_ids": t_ids,
-                        "target_s_ids": s_ids,
-                    }
-                )
+                prepared_pre.append(item_pre)
             denom = max(total_tokens, 1)
             return prepared_pre, {
                 "set_source": set_source,
                 "tau_abs": float(tau_abs),
                 "tau_rel": float(tau_rel),
                 "k_max": int(k_max),
+                "tau_y": float(tau_y),
+                "alpha_y": float(alpha_y),
+                "force_singleton_ids": forced_clean,
                 "mean_set_size": float(total_size) / float(denom),
                 "singleton_frac": float(total_singletons) / float(denom),
+                "support_gated_frac": 0.0,
+                "dominance_gated_frac": 0.0,
+                "any_gated_frac": 0.0,
+                "gold_dominated_open_frac": (
+                    float(total_gold_dom_open) / float(total_open) if total_open > 0 else 0.0
+                ),
+                "eos_forced_frac": float(total_eos_forced) / float(denom),
                 "total_target_tokens": total_tokens,
             }
 
         # Validate every record's raw source schema and materialize in bounded chunks
         # so transient scratch stays small (~100 MB instead of multi-GB at 20k records).
+        require_q0 = (float(tau_y) > 0.0) or (float(alpha_y) > 0.0) or (mode == "set_kd")
+        if set_source == "fs_priv":
+            all_have_priv_y = all(
+                isinstance(rec.get("fs_priv"), Mapping)
+                and isinstance(rec["fs_priv"].get("y_score"), torch.Tensor)
+                for rec in records
+            )
+            if require_q0 and not all_have_priv_y:
+                raise ValueError(
+                    "set_source='fs_priv' cannot be used with mode='set_kd' or tau_y/alpha_y > 0 "
+                    "because cached 'q0_probs' stores p_fs_blind(y*), not p_fs_priv(y*). "
+                    "Use set_source='fs_blind' (exact) or 'fs_overlap' (conservative shrinkage), "
+                    "or cache fs_priv['y_score']."
+                )
+            use_y_scores = all_have_priv_y
+        else:
+            all_have_q0 = all(rec.get("q0_probs") is not None for rec in records)
+            use_y_scores = require_q0 or all_have_q0
+
         prepared_set: list[dict[str, torch.Tensor]] = []
         total_tokens = 0
         total_size = 0
         total_singletons = 0
+        total_eos_forced = 0
+        total_support_gated = 0
+        total_dominance_gated = 0
+        total_any_gated = 0
+        total_open = 0
+        total_gold_dom_open = 0
         expected_k_alt: int | None = None
 
         for start in range(0, len(records), chunk_size):
             chunk = records[start : start + chunk_size]
             chunk_p_ids: list[torch.Tensor] = []
             chunk_t_ids: list[torch.Tensor] = []
+            chunk_q0: list[torch.Tensor] = []
             chunk_alt_ids: list[torch.Tensor] = []
             chunk_alt_scores: list[torch.Tensor] = []
             chunk_max_score: list[torch.Tensor] = []
@@ -218,6 +315,17 @@ def prepare_training_records(
                         )
 
                 t_len = int(t_ids.numel())
+                if use_y_scores:
+                    y_raw = src_block.get("y_score") if set_source == "fs_priv" else rec.get("q0_probs")
+                    y_field = f"{set_source}['y_score']" if set_source == "fs_priv" else "'q0_probs'"
+                    if not isinstance(y_raw, torch.Tensor) or y_raw.ndim != 1 or y_raw.numel() != t_len:
+                        raise ValueError(
+                            f"Mode {mode!r} (tau_y={tau_y}, alpha_y={alpha_y}) requires valid 1D "
+                            f"{y_field} matching target_ids length {t_len} on record {idx}, "
+                            f"got {type(y_raw).__name__} with shape {getattr(y_raw, 'shape', None)}."
+                        )
+                    chunk_q0.append(y_raw)
+
                 alt_ids = src_block["alt_ids"]
                 alt_scores = src_block["alt_scores"]
                 max_score = src_block["max_score"]
@@ -261,7 +369,7 @@ def prepare_training_records(
                 chunk_max_score.append(max_score)
                 chunk_lengths.append(t_len)
 
-            chunk_s_ids = materialize_token_sets(
+            chunk_s_ids, chunk_s_weights, chunk_stats = materialize_token_sets_with_stats(
                 target_ids=torch.cat(chunk_t_ids, dim=0),
                 alt_ids=torch.cat(chunk_alt_ids, dim=0),
                 alt_scores=torch.cat(chunk_alt_scores, dim=0),
@@ -269,24 +377,49 @@ def prepare_training_records(
                 tau_abs=tau_abs,
                 tau_rel=tau_rel,
                 k_max=k_max,
-                force_singleton_ids=force_singleton_ids,
+                force_singleton_ids=forced_clean,
+                y_scores=torch.cat(chunk_q0, dim=0) if use_y_scores else None,
+                tau_y=tau_y,
+                alpha_y=alpha_y,
+                return_weights=(mode == "set_kd"),
             )
-            sizes = (chunk_s_ids >= 0).sum(dim=-1)
-            total_tokens += int(sizes.numel())
-            total_size += int(sizes.sum().item())
-            total_singletons += int((sizes == 1).sum().item())
+            total_tokens += chunk_stats["total_tokens"]
+            total_size += chunk_stats["total_size"]
+            total_singletons += chunk_stats["total_singletons"]
+            total_eos_forced += chunk_stats["eos_forced_count"]
+            total_support_gated += chunk_stats["support_gated_count"]
+            total_dominance_gated += chunk_stats["dominance_gated_count"]
+            total_any_gated += chunk_stats["any_gated_count"]
+            total_open += chunk_stats["open_count"]
+            total_gold_dom_open += chunk_stats["gold_dominated_open_count"]
 
-            for p_ids, t_ids, s_ids_i in zip(
-                chunk_p_ids, chunk_t_ids, torch.split(chunk_s_ids, chunk_lengths, dim=0)
-            ):
-                prepared_set.append(
-                    {
-                        "prompt_zs_ids": p_ids,
-                        "target_ids": t_ids,
-                        "target_s_ids": s_ids_i.clone(),
-                    }
+            split_s_ids = torch.split(chunk_s_ids, chunk_lengths, dim=0)
+            if mode == "set_kd":
+                assert chunk_s_weights is not None
+                split_s_weights = torch.split(
+                    chunk_s_weights.to(dtype=torch.bfloat16), chunk_lengths, dim=0
                 )
-            del chunk_s_ids, sizes
+                for p_ids, t_ids, s_ids_i, s_w_i in zip(
+                    chunk_p_ids, chunk_t_ids, split_s_ids, split_s_weights
+                ):
+                    prepared_set.append(
+                        {
+                            "prompt_zs_ids": p_ids,
+                            "target_ids": t_ids,
+                            "target_s_ids": s_ids_i.clone(),
+                            "target_s_weights": s_w_i.clone(),
+                        }
+                    )
+            else:
+                for p_ids, t_ids, s_ids_i in zip(chunk_p_ids, chunk_t_ids, split_s_ids):
+                    prepared_set.append(
+                        {
+                            "prompt_zs_ids": p_ids,
+                            "target_ids": t_ids,
+                            "target_s_ids": s_ids_i.clone(),
+                        }
+                    )
+            del chunk_s_ids, chunk_s_weights
 
         denom = max(total_tokens, 1)
         set_diagnostics = {
@@ -294,11 +427,18 @@ def prepare_training_records(
             "tau_abs": float(tau_abs),
             "tau_rel": float(tau_rel),
             "k_max": int(k_max),
-            "force_singleton_ids": sorted(
-                {int(x) for x in (force_singleton_ids or []) if int(x) >= 0}
-            ),
+            "tau_y": float(tau_y),
+            "alpha_y": float(alpha_y),
+            "force_singleton_ids": forced_clean,
             "mean_set_size": float(total_size) / float(denom),
             "singleton_frac": float(total_singletons) / float(denom),
+            "support_gated_frac": float(total_support_gated) / float(denom),
+            "dominance_gated_frac": float(total_dominance_gated) / float(denom),
+            "any_gated_frac": float(total_any_gated) / float(denom),
+            "gold_dominated_open_frac": (
+                float(total_gold_dom_open) / float(total_open) if total_open > 0 else 0.0
+            ),
+            "eos_forced_frac": float(total_eos_forced) / float(denom),
             "total_target_tokens": total_tokens,
         }
         return prepared_set, set_diagnostics
@@ -348,6 +488,7 @@ def collate_cached_batch(
 
     q0_flags = [rec.get("q0_probs") is not None for rec in records]
     set_flags = [rec.get("target_s_ids") is not None for rec in records]
+    weight_flags = [rec.get("target_s_weights") is not None for rec in records]
     if any(q0_flags) and not all(q0_flags):
         raise ValueError(
             "Mixed batch schema: some records include 'q0_probs' while others omit it."
@@ -356,11 +497,28 @@ def collate_cached_batch(
         raise ValueError(
             "Mixed batch schema: some records include 'target_s_ids' while others omit it."
         )
+    if any(weight_flags) and not all(weight_flags):
+        raise ValueError(
+            "Mixed batch schema: some records include 'target_s_weights' while others omit it."
+        )
     has_q0 = all(q0_flags)
     has_sets = all(set_flags)
+    has_weights = all(weight_flags)
+    if has_weights and not has_sets:
+        raise ValueError(
+            "Invalid batch schema: records include 'target_s_weights' without 'target_s_ids'."
+        )
 
     parsed: list[
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, int, int]
+        tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor | None,
+            torch.Tensor | None,
+            int,
+            int,
+        ]
     ] = []
     max_len = 0
     k_max: int | None = None
@@ -381,6 +539,7 @@ def collate_cached_batch(
                 )
 
         target_s_ids: torch.Tensor | None = None
+        target_s_weights: torch.Tensor | None = None
         if has_sets:
             target_s_ids = rec["target_s_ids"].to(dtype=torch.int32)
             if target_s_ids.ndim != 2 or target_s_ids.shape[0] != t_len or target_s_ids.shape[1] < 1:
@@ -395,9 +554,24 @@ def collate_cached_batch(
                 raise ValueError(
                     f"Inconsistent k_max in batch: expected {k_max}, got {cur_k}."
                 )
+            if has_weights:
+                w_rec = rec["target_s_weights"]
+                if not isinstance(w_rec, torch.Tensor) or not w_rec.is_floating_point():
+                    raise ValueError(
+                        f"Expected floating-point 'target_s_weights' on record {idx}, "
+                        f"got {type(w_rec).__name__} ({getattr(w_rec, 'dtype', None)})."
+                    )
+                target_s_weights = w_rec.to(dtype=torch.bfloat16)
+                if target_s_weights.shape != target_s_ids.shape:
+                    raise ValueError(
+                        f"Mismatched target_s_ids {tuple(target_s_ids.shape)} and "
+                        f"target_s_weights shape {tuple(target_s_weights.shape)}."
+                    )
 
         seq_len = p_len + t_len
-        parsed.append((prompt_ids, target_ids, q0_target, target_s_ids, p_len, seq_len))
+        parsed.append(
+            (prompt_ids, target_ids, q0_target, target_s_ids, target_s_weights, p_len, seq_len)
+        )
         if seq_len > max_len:
             max_len = seq_len
 
@@ -410,8 +584,13 @@ def collate_cached_batch(
         if (has_sets and k_max is not None)
         else None
     )
+    batch_s_weights = (
+        torch.zeros((batch_size, max_len, k_max), dtype=torch.bfloat16)
+        if (has_weights and k_max is not None)
+        else None
+    )
 
-    for b, (p_ids, t_ids, q0_t, t_s_ids, p_len, seq_len) in enumerate(parsed):
+    for b, (p_ids, t_ids, q0_t, t_s_ids, t_s_weights, p_len, seq_len) in enumerate(parsed):
         batch_input_ids[b, :p_len] = p_ids
         batch_input_ids[b, p_len:seq_len] = t_ids
         batch_attention_mask[b, :seq_len] = 1
@@ -420,6 +599,8 @@ def collate_cached_batch(
             batch_q0[b, p_len:seq_len] = q0_t
         if batch_s_ids is not None and t_s_ids is not None:
             batch_s_ids[b, p_len:seq_len, :] = t_s_ids
+        if batch_s_weights is not None and t_s_weights is not None:
+            batch_s_weights[b, p_len:seq_len, :] = t_s_weights
 
     out: dict[str, torch.Tensor | None] = {
         "input_ids": batch_input_ids,
@@ -429,6 +610,8 @@ def collate_cached_batch(
     }
     if batch_s_ids is not None:
         out["s_ids"] = batch_s_ids
+    if batch_s_weights is not None:
+        out["s_weights"] = batch_s_weights
     return out
 
 
@@ -491,6 +674,9 @@ def train_loop(
     tau_abs: float = 0.05,
     tau_rel: float = 0.25,
     k_max: int = 8,
+    tau_y: float = 0.0,
+    alpha_y: float = 0.0,
+    precomputed_set_diagnostics: Mapping[str, Any] | None = None,
     _precomputed_set_diagnostics: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run deterministic full-parameter training over cached records."""
@@ -512,11 +698,16 @@ def train_loop(
         )
 
     is_set_mode = mode in VALID_SET_LOSS_MODES
-    if _precomputed_set_diagnostics is not None and is_set_mode:
+    effective_precomp = (
+        precomputed_set_diagnostics
+        if precomputed_set_diagnostics is not None
+        else _precomputed_set_diagnostics
+    )
+    if effective_precomp is not None and is_set_mode:
         prepared_records = list(records)
-        set_diagnostics: dict[str, Any] | None = dict(_precomputed_set_diagnostics)
-    elif _precomputed_set_diagnostics is not None and not is_set_mode:
-        raise ValueError("_precomputed_set_diagnostics is only valid for set loss modes.")
+        set_diagnostics: dict[str, Any] | None = dict(effective_precomp)
+    elif effective_precomp is not None and not is_set_mode:
+        raise ValueError("precomputed_set_diagnostics is only valid for set loss modes.")
     else:
         loop_singleton_ids: list[int] | None = None
         if tokenizer is not None:
@@ -534,6 +725,8 @@ def train_loop(
             tau_abs=tau_abs,
             tau_rel=tau_rel,
             k_max=k_max,
+            tau_y=tau_y,
+            alpha_y=alpha_y,
             force_singleton_ids=loop_singleton_ids,
         )
 
@@ -542,8 +735,13 @@ def train_loop(
             f"[train:{mode}] Materialized sets: source={set_diagnostics['set_source']} "
             f"tau_abs={set_diagnostics['tau_abs']} tau_rel={set_diagnostics['tau_rel']} "
             f"k_max={set_diagnostics['k_max']} "
+            f"tau_y={set_diagnostics.get('tau_y', 0.0)} alpha_y={set_diagnostics.get('alpha_y', 0.0)} "
             f"mean_set_size={set_diagnostics['mean_set_size']:.4f} "
-            f"singleton_frac={set_diagnostics['singleton_frac']:.4f}",
+            f"singleton_frac={set_diagnostics['singleton_frac']:.4f} "
+            f"sup_gate={set_diagnostics.get('support_gated_frac', 0.0):.4f} "
+            f"dom_gate={set_diagnostics.get('dominance_gated_frac', 0.0):.4f} "
+            f"gold_dom_open={set_diagnostics.get('gold_dominated_open_frac', 0.0):.4f} "
+            f"eos_forced={set_diagnostics.get('eos_forced_frac', 0.0):.4f}",
             flush=True,
         )
 
@@ -634,6 +832,9 @@ def train_loop(
                     "mean_set_size": 0.0,
                     "singleton_frac": 0.0,
                 }
+                if mode == "set_kd":
+                    agg_metrics["kl_set"] = 0.0
+                    agg_metrics["mean_q_entropy"] = 0.0
             else:
                 agg_metrics = {
                     "nll_unweighted": 0.0,
@@ -663,13 +864,20 @@ def train_loop(
                 if is_set_mode:
                     assert mb.get("s_ids") is not None
                     s_ids = mb["s_ids"].to(device, non_blocking=True)
+                    s_weights_cpu = mb.get("s_weights")
+                    s_weights = (
+                        s_weights_cpu.to(device, non_blocking=True)
+                        if s_weights_cpu is not None
+                        else None
+                    )
                     mb_loss, mb_metrics = compute_set_loss(
                         logits=outputs.logits,
                         labels=labels,
                         s_ids=s_ids,
                         mode=mode,
+                        s_weights=s_weights,
                     )
-                    del s_ids
+                    del s_ids, s_weights
                 else:
                     q0_tensor = mb["q0_probs"]
                     q0_probs = (
@@ -735,10 +943,15 @@ def train_loop(
                 with legacy_metrics_path.open("a", encoding="utf-8") as fh:
                     fh.write(serialized)
                 if is_set_mode:
+                    kd_extra = (
+                        f" kl={agg_metrics['kl_set']:.4f} H_q={agg_metrics['mean_q_entropy']:.3f}"
+                        if mode == "set_kd"
+                        else ""
+                    )
                     print(
                         f"[train:{mode}] step={global_step}/{total_steps} "
                         f"epoch={row['epoch']:.2f} lr={current_lr:.2e} "
-                        f"loss={agg_loss:.4f} nll={agg_metrics['nll_unweighted']:.4f} "
+                        f"loss={agg_loss:.4f}{kd_extra} nll={agg_metrics['nll_unweighted']:.4f} "
                         f"M_t={agg_metrics['mean_M_t']:.3f} p_y={agg_metrics['mean_p_ystar']:.3f} "
                         f"alt_share={agg_metrics['alt_mass_share']:.3f} "
                         f"|S|={agg_metrics['mean_set_size']:.2f} "
@@ -810,7 +1023,7 @@ def _copy_multimodal_processor_files(model_id: str, final_dir: Path) -> None:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Full-parameter bfloat16 trainer for SFT, DFT, DFT-Bridge, Set-NLL, and Norm-SFT."
+            "Full-parameter bfloat16 trainer for SFT, DFT, DFT-Bridge, Set-NLL, Set-KD, and Norm-SFT."
         )
     )
     parser.add_argument("--model_id", type=str, default="Qwen/Qwen3-1.7B-Base")
@@ -821,6 +1034,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tau_abs", type=float, default=0.05)
     parser.add_argument("--tau_rel", type=float, default=0.25)
     parser.add_argument("--k_max", type=int, default=8)
+    parser.add_argument("--tau_y", type=float, default=0.0)
+    parser.add_argument("--alpha_y", type=float, default=0.0)
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--weight_decay", type=float, default=0.01)
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
@@ -893,6 +1108,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         tau_abs=args.tau_abs,
         tau_rel=args.tau_rel,
         k_max=args.k_max,
+        tau_y=args.tau_y,
+        alpha_y=args.alpha_y,
         force_singleton_ids=force_singleton_ids,
     )
     del raw_records, payload
@@ -936,7 +1153,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         tau_abs=args.tau_abs,
         tau_rel=args.tau_rel,
         k_max=args.k_max,
-        _precomputed_set_diagnostics=set_diagnostics,
+        tau_y=args.tau_y,
+        alpha_y=args.alpha_y,
+        precomputed_set_diagnostics=set_diagnostics,
     )
 
 

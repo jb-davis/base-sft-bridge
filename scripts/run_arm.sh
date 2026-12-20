@@ -12,6 +12,7 @@ set -euo pipefail
 #   base_0shot | base_4shot
 #   sft | dft | dft_bridge
 #   set_nll_fs_blind | set_nll_fs_priv | set_nll_fs_overlap
+#   set_kd_fs_blind | set_kd_fs_overlap
 #   norm_sft_fs_blind | norm_sft_fs_priv | norm_sft_fs_overlap
 #
 # Examples:
@@ -29,7 +30,7 @@ MODEL="${1:-${MODEL:-Qwen/Qwen3-4B-Base}}"
 ARM="${2:-${ARM:-}}"
 if [[ -z "${ARM}" ]]; then
     echo "Usage: bash scripts/run_arm.sh <MODEL> <ARM>" >&2
-    echo "Arms: base_0shot, base_4shot, sft, dft, dft_bridge, set_nll_fs_{blind,priv,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
+    echo "Arms: base_0shot, base_4shot, sft, dft, dft_bridge, set_nll_fs_{blind,priv,overlap}, set_kd_fs_{blind,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
     exit 2
 fi
 
@@ -51,6 +52,8 @@ EPOCHS="${EPOCHS:-2}"
 TAU_ABS="${TAU_ABS:-0.05}"
 TAU_REL="${TAU_REL:-0.25}"
 K_MAX="${K_MAX:-8}"
+TAU_Y="${TAU_Y:-0.0}"
+ALPHA_Y="${ALPHA_Y:-0.0}"
 
 BENCHMARKS="${BENCHMARKS:-math500,amc23,minervamath,mmlu_pro}"
 USE_VLLM="${USE_VLLM:-1}"
@@ -91,13 +94,17 @@ case "${ARM}" in
         MODE="set_nll"
         SET_SOURCE="${ARM#set_nll_}"
         ;;
+    set_kd_fs_blind|set_kd_fs_overlap)
+        MODE="set_kd"
+        SET_SOURCE="${ARM#set_kd_}"
+        ;;
     norm_sft_fs_blind|norm_sft_fs_priv|norm_sft_fs_overlap)
         MODE="norm_sft"
         SET_SOURCE="${ARM#norm_sft_}"
         ;;
     *)
         echo "[error] Unknown arm '${ARM}'." >&2
-        echo "Supported arms: base_0shot, base_4shot, sft, dft, dft_bridge, set_nll_fs_{blind,priv,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
+        echo "Supported arms: base_0shot, base_4shot, sft, dft, dft_bridge, set_nll_fs_{blind,priv,overlap}, set_kd_fs_{blind,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
         exit 2
         ;;
 esac
@@ -108,9 +115,79 @@ can_resume() {
 
 is_train_done() {
     local arm_dir="$1"
-    can_resume \
-        && [[ -f "${arm_dir}/final/config.json" ]] \
-        && [[ -f "${arm_dir}/train_metrics.jsonl" ]]
+    if ! can_resume \
+        || [[ ! -f "${arm_dir}/final/config.json" ]] \
+        || [[ ! -f "${arm_dir}/train_metrics.jsonl" ]]; then
+        return 1
+    fi
+    if [[ ! -f "${arm_dir}/train_config.json" ]]; then
+        return 0
+    fi
+    local rc=0
+    "${PYTHON_BIN}" - \
+        "${arm_dir}/train_config.json" \
+        "${MODE}" "${SET_SOURCE}" "${TAU_ABS}" "${TAU_REL}" "${K_MAX}" "${TAU_Y}" "${ALPHA_Y}" \
+        "${LR}" "${EPOCHS}" "${GLOBAL_BATCH_SIZE}" "${SEED}" "${MODEL}" <<'PY' || rc=$?
+import json
+import math
+import sys
+
+(
+    cfg_path,
+    req_mode,
+    req_src,
+    req_tabs,
+    req_trel,
+    req_kmax,
+    req_ty,
+    req_ay,
+    req_lr,
+    req_epochs,
+    req_gbs,
+    req_seed,
+    req_model,
+) = sys.argv[1:14]
+try:
+    with open(cfg_path, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    if not isinstance(cfg, dict):
+        sys.exit(2)
+    if str(cfg.get("mode", "")) != req_mode:
+        sys.exit(2)
+    if "model_id" in cfg and str(cfg["model_id"]) != req_model:
+        sys.exit(2)
+    if "lr" in cfg and not math.isclose(float(cfg["lr"]), float(req_lr), rel_tol=1e-6, abs_tol=1e-12):
+        sys.exit(2)
+    if "epochs" in cfg and int(cfg["epochs"]) != int(req_epochs):
+        sys.exit(2)
+    if "global_batch_size" in cfg and int(cfg["global_batch_size"]) != int(req_gbs):
+        sys.exit(2)
+    if "seed" in cfg and int(cfg["seed"]) != int(req_seed):
+        sys.exit(2)
+    if req_mode in ("set_nll", "set_kd", "norm_sft"):
+        if str(cfg.get("set_source", "")) != req_src:
+            sys.exit(2)
+        if int(cfg.get("k_max", -1)) != int(req_kmax):
+            sys.exit(2)
+        for key, req_val, default in (
+            ("tau_abs", float(req_tabs), 0.05),
+            ("tau_rel", float(req_trel), 0.25),
+            ("tau_y", float(req_ty), 0.0),
+            ("alpha_y", float(req_ay), 0.0),
+        ):
+            saved = float(cfg.get(key, default))
+            if not math.isclose(saved, req_val, rel_tol=1e-6, abs_tol=1e-6):
+                sys.exit(2)
+except Exception:
+    sys.exit(2)
+sys.exit(0)
+PY
+    if [[ "${rc}" == "2" ]]; then
+        echo "[error] Existing checkpoint at '${arm_dir}' has mismatched/corrupt train_config.json." >&2
+        echo "        Set RUN_NAME=<distinct_name> to avoid overwriting, or FORCE_RERUN=1 to retrain in place." >&2
+        exit 1
+    fi
+    return "${rc}"
 }
 
 is_eval_done() {
@@ -187,12 +264,14 @@ if [[ "${IS_BASE}" == "0" ]]; then
             --epochs "${EPOCHS}"
             --seed "${SEED}"
         )
-        if [[ "${MODE}" == "set_nll" || "${MODE}" == "norm_sft" ]]; then
+        if [[ "${MODE}" == "set_nll" || "${MODE}" == "set_kd" || "${MODE}" == "norm_sft" ]]; then
             train_cmd+=(
                 --set_source "${SET_SOURCE}"
                 --tau_abs "${TAU_ABS}"
                 --tau_rel "${TAU_REL}"
                 --k_max "${K_MAX}"
+                --tau_y "${TAU_Y}"
+                --alpha_y "${ALPHA_Y}"
             )
         fi
         "${train_cmd[@]}"

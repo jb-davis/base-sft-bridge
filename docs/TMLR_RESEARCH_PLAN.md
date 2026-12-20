@@ -65,17 +65,21 @@ $$\mathcal{L}_{\text{Set-NLL}}(\theta) = -\frac{1}{N} \sum_{t} \log \sum_{u \in 
 
 ---
 
-## 4. Decision Gates After Gemma & Llama Finish
+## 4. Phase-Transition Discovery & Revised `3 × 2 × 2` Factorial Plan (Set-KD + Support Gating)
 
-1. **Gate A (Ideal outcome — Set-NLL beats/matches SFT math with much better MMLU-Pro AND beats `norm_sft` across all 3 families):**
-   - Re-run `Qwen3-4B-Base` Set-NLL + `norm_sft` arms with `<eos>` fix (`71df5e7`) so all 3 models are 100% apples-to-apples.
-   - Run the **Gentler-SFT Pareto curve** (`sft` at `LR=5e-6`, `1e-5`, and `EPOCHS=1`) + **Set-NLL shorter/gentler schedule** (to recover `AMC23 pass@16` diversity) + **threshold/`k_max` ablation** on the existing `Qwen3-4B-Base` `K_ALT=31` cache.
-   - Optional scaling bonus: `Qwen3-1.7B-Base` & `Qwen3-8B-Base` (all 1-GPU) and/or `100k` data scaling on `Qwen3-4B-Base`.
+Following completion of all three initial 20k runs (with MMLU-Pro re-graded via `scripts/regrade_mmlu_pro.py`), two mechanistic failure modes of un-gated Set-NLL emerged:
+1. **Weak-prior epistemic deficit (Gemma-3-4B, Llama-3.1-8B):** Without a gold-support gate, un-gated Set-NLL admits wrong alternatives even when $p_{\text{fs}}(y^*_t) \ll 1$, causing `norm_sft_fs_overlap` to beat `set_nll_fs_overlap` across every benchmark (opposite sign from strong-prior `Qwen3-4B-Base`).
+2. **Within-set AdamW entropy ratchet (all 3 families):** Dynamic `LogSumExp` self-weights $v \in \mathcal{S}_t$ by $p_\theta(v)/M_t$, driving `M_t -> 0.999` and collapsing `AMC23 uniq` / `pass@16`.
 
-2. **Gate B (Regime-dependent outcome — Set-NLL wins strongly on high-prior `Qwen3-4B`, while `fs_blind` trails `SFT` on weak-prior `Gemma`/`Llama`):**
-   - Check whether **`fs_overlap` > `fs_blind`** on Gemma/Llama (validating answer-privileged mistake filtering when the base prior is weak).
-   - Check whether tighter admission (`tau_abs=0.10–0.15`, `tau_rel=0.40`) or an **external stronger teacher** (for candidate set construction) fixes the weak-base regime — turning a limitation into a clean, sharp theoretical & empirical finding on *when* self-elicited candidate sets help vs. reinforce base misconceptions.
+**Truncated Set-KD** decomposes cleanly (up to $\theta$-independent $H(q_t)$) into Set-NLL's out-of-set probability drain plus an explicit within-set conditional KL anchor:
+$$\underbrace{\ell_{\text{Set-KD}}(\theta) - H(q_t)}_{\text{kl\_set } = D_{\text{KL}}(q_t \,\Vert\, p_\theta)} = \underbrace{-\log M_t(\theta)}_{\ell_{\text{Set-NLL}}(\theta)} + \underbrace{D_{\text{KL}}(q_t \,\Vert\, \tilde{p}_\theta)}_{\text{within-set shape anchor}}$$
 
-3. **Gate C (Always include for TMLR rigor):**
-   - Exact reproducibility metadata (seeds, commit SHA, container definition, strict decontamination against `MATH-500`, `AMC23`, `MinervaMath`, and held-out exemplars).
-   - Honest reporting of failure modes (`<eos>` suppression before `force_singleton_ids`, and `M_t -> 0.999` rich-get-richer logit sharpening under multi-epoch training).
+**Cache-source weight semantics:** For `fs_blind`, both `y_scores` (`q0_probs`) and `alt_scores` come directly from $p_{\text{fs\_blind}}$. For `fs_overlap`, `y_scores = q0_probs` ($p_{\text{fs\_blind}}(y^*_t)$) while `alt_scores = min(p_blind, p_priv)`, yielding a conservative shrinkage toward $y^*_t$ whenever an alternative's probability drops under answer-privileged conditioning.
+
+### Decision Gates & Next Experiments
+1. **Step 2.0 (CPU Calibration):** Sweep $\tau_y \in \{0.0, 0.01, 0.02, 0.03, 0.05, 0.10, 0.15, 0.20\}$ and $\alpha_y \in \{0.0, 0.25, 0.50\}$ via `scripts/calibrate_gates.py` across all three 20k caches, inspect decoded tokens in $p_{\text{fs}}(y^*_t) \in [0.02, 0.10]$, and lock one uniform gated setting $(\tau_y^*, \alpha_y^*)$.
+2. **Step 2.1 (`3 × 2 × 2` Factorial Sweep on `fs_blind`):** Run all 4 cells (`{set_nll, set_kd} × {tau_y=0.0, tau_y=tau_y*}`) post-`<eos>`-fix across `Qwen3-4B-Base`, `gemma-3-4b-pt`, and `Llama-3.1-8B`.
+3. **Step 2.2 (Supplementary Controls):**
+   - Gentler-SFT Pareto control (`sft` at `LR=5e-6`, `1e-5`, `EPOCHS=1`).
+   - Hyperparameter / `fs_overlap` sensitivity (including post-`<eos>`-fix `Qwen3-4B-Base` `set_nll_fs_overlap` refresh).
+   - Exact reproducibility metadata and honest reporting of failure modes (`<eos>` suppression, AdamW logit sharpening, and weak-prior sign flip).
