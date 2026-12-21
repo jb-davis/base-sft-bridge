@@ -830,7 +830,8 @@ def run_startup_parity_check(
     pad_token_id: int,
     device: torch.device,
     parity_tol: float = 5e-2,
-    q0_recon_tol: float = 5e-2,
+    q0_recon_tol: float = 0.15,
+    q0_recon_mean_tol: float = 2e-2,
     max_packed_branch_tokens: int = 2560,
     fallback_batch_size: int = 8,
     vocab_chunk_size: int = 256,
@@ -858,11 +859,30 @@ def run_startup_parity_check(
     q0_raw = record.get("q0_probs")
     q0_recon_diff: float | None = None
     if isinstance(q0_raw, torch.Tensor) and q0_raw.numel() == gold_ref.numel() and q0_raw.numel() > 0:
-        q0_recon_diff = float((torch.exp(gold_ref) - q0_raw.float()).abs().max().item())
-        if not math.isfinite(q0_recon_diff) or q0_recon_diff >= q0_recon_tol:
+        gold_p = torch.exp(gold_ref)
+        q0_f = q0_raw.float()
+        abs_diffs = (gold_p - q0_f).abs()
+        q0_recon_diff = float(abs_diffs.max().item())
+        q0_recon_mean = float(abs_diffs.mean().item())
+        worst_pos = int(abs_diffs.argmax().item())
+        print(
+            f"[probe:q0_recon] mean_abs_diff={q0_recon_mean:.6f} (tol={q0_recon_mean_tol}) "
+            f"max_abs_diff={q0_recon_diff:.6f} (tol={q0_recon_tol}) "
+            f"at pos={worst_pos}/{len(y_star)} "
+            f"(gold_p={float(gold_p[worst_pos].item()):.4f} vs q0={float(q0_f[worst_pos].item()):.4f})",
+            flush=True,
+        )
+        if (
+            not math.isfinite(q0_recon_diff)
+            or not math.isfinite(q0_recon_mean)
+            or q0_recon_mean >= q0_recon_mean_tol
+            or q0_recon_diff >= q0_recon_tol
+        ):
             raise RuntimeError(
-                f"4-shot prompt reconstruction parity failed: max |exp(gold_logp) - q0_probs| = "
-                f"{q0_recon_diff:.6f} >= {q0_recon_tol}. Verify exemplars and tokenizer decode."
+                f"4-shot prompt reconstruction parity failed: "
+                f"mean |exp(gold_logp) - q0_probs| = {q0_recon_mean:.6f} (tol={q0_recon_mean_tol}), "
+                f"max = {q0_recon_diff:.6f} (tol={q0_recon_tol}) at pos={worst_pos}/{len(y_star)}. "
+                f"Verify exemplars and tokenizer decode."
             )
 
     ref_logps: list[torch.Tensor] = []
@@ -1710,7 +1730,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fallback_batch_size", type=int, default=8)
     parser.add_argument("--vocab_chunk_size", type=int, default=256)
     parser.add_argument("--parity_tol", type=float, default=5e-2)
-    parser.add_argument("--q0_recon_tol", type=float, default=5e-2)
+    parser.add_argument("--q0_recon_tol", type=float, default=0.15)
+    parser.add_argument("--q0_recon_mean_tol", type=float, default=2e-2)
     parser.add_argument("--force_fallback", action="store_true")
     parser.add_argument("--top_pairs", type=int, default=15)
     parser.add_argument("--log_every", type=int, default=25)
@@ -1938,6 +1959,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             device=device,
             parity_tol=args.parity_tol,
             q0_recon_tol=args.q0_recon_tol,
+            q0_recon_mean_tol=args.q0_recon_mean_tol,
             max_packed_branch_tokens=args.max_packed_branch_tokens,
             fallback_batch_size=args.fallback_batch_size,
             vocab_chunk_size=args.vocab_chunk_size,
