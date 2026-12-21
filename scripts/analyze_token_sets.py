@@ -184,6 +184,7 @@ def analyze_cache_source(
     max_examples: int = -1,
     top_pairs: int = 20,
     chunk_size: int = 512,
+    force_singleton_ids: Sequence[int] | None = None,
     _shared_cache: tuple[dict[int, str], dict[int, int]] | None = None,
 ) -> dict[str, Any]:
     """Compute vectorized token-category statistics for one source in a cached ``.pt`` file."""
@@ -266,7 +267,8 @@ def analyze_cache_source(
             tau_abs=tau_abs,
             tau_rel=tau_rel,
             k_max=k_max,
-            assume_unique=True,
+            assume_unique=False,
+            force_singleton_ids=force_singleton_ids,
         )
         cat_lut = _ensure_lut(s_ids)
 
@@ -503,6 +505,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         label = Path(model_id).name if "/" in model_id else model_id
 
         tokenizer = AutoTokenizer.from_pretrained(model_id)
+        forced_ids = sorted(
+            {
+                int(x)
+                for x in [
+                    meta.get("eos_token_id"),
+                    getattr(tokenizer, "eos_token_id", None),
+                    *(getattr(tokenizer, "all_special_ids", None) or []),
+                ]
+                if x is not None and int(x) >= 0
+            }
+        )
         shared_cache: tuple[dict[int, str], dict[int, int]] = ({}, {})
 
         by_src: dict[str, Any] = {}
@@ -521,6 +534,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 k_max=args.k_max,
                 max_examples=args.max_examples,
                 top_pairs=args.top_pairs,
+                force_singleton_ids=forced_ids or None,
                 _shared_cache=shared_cache,
             )
         all_results[label] = by_src
