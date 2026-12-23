@@ -111,6 +111,8 @@ def _load_train_diagnostics(arm_dir: Path) -> dict[str, Any] | None:
     last_row = _read_last_jsonl_record(arm_dir / "metrics.jsonl")
     if last_row is None:
         last_row = _read_last_jsonl_record(arm_dir / "train_metrics.jsonl")
+    if last_row is None:
+        last_row = _read_last_jsonl_record(arm_dir / "grpo_metrics.jsonl")
 
     if train_cfg is None and set_diag is None and last_row is None:
         return None

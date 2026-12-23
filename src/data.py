@@ -315,16 +315,21 @@ def load_numinamath_train(
     max_chars: int = 3500,
     seed: int = 42,
     exemplars: Sequence[Mapping[str, str]] | None = None,
+    offset: int = 0,
 ) -> list[dict[str, str]]:
     """Load strictly decontaminated ``AI-MO/NuminaMath-CoT`` training records.
 
     Excludes any row whose normalized ``problem`` matches any held-out exemplar or
     any test problem from ``HuggingFaceH4/MATH-500``, ``math-ai/amc23``, or
-    ``math-ai/minervamath``. Shuffles deterministically with ``seed`` and returns
-    up to ``n_samples`` records with unmodified raw ``solution`` text as ``target_text``.
+    ``math-ai/minervamath``. Shuffles deterministically with ``seed``, skips the
+    first ``offset`` valid decontaminated records (so Stage-2 RL can take a
+    disjoint slice after Stage-1 SFT), and returns up to ``n_samples`` records
+    with unmodified raw ``solution`` text as ``target_text``.
     """
     if n_samples < 0:
         raise ValueError(f"n_samples must be non-negative, got {n_samples}.")
+    if offset < 0:
+        raise ValueError(f"offset must be non-negative, got {offset}.")
     if n_samples == 0:
         return []
 
@@ -342,6 +347,7 @@ def load_numinamath_train(
     shuffled = dataset.shuffle(seed=seed)
 
     examples: list[dict[str, str]] = []
+    skipped_valid = 0
     for row in shuffled:
         raw_problem = row.get("problem")
         raw_solution = row.get("solution")
@@ -360,6 +366,10 @@ def load_numinamath_train(
 
         answer = extract_last_boxed(solution)
         if answer is None:
+            continue
+
+        if skipped_valid < offset:
+            skipped_valid += 1
             continue
 
         examples.append(
