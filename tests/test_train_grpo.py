@@ -765,12 +765,20 @@ def test_vllm_prefix_adaptation_with_real_gemma3_vlm_and_zero_load() -> None:
     gemma_vlm = _make_tiny_gemma3_vlm()
     gemma_causal = _make_tiny_gemma3_causal()
 
-    # 1) Real HF Gemma3ForConditionalGeneration -> VLM-shaped vLLM: must route to TOP-LEVEL load_weights!
+    # 1) Real HF Gemma3ForConditionalGeneration -> VLM-shaped vLLM:
+    #    must skip frozen vision_tower/projector, strip model.language_model.* -> model.*,
+    #    and route directly to vllm.language_model.load_weights!
     vllm_vlm = _FakeVllmGemma3VLM()
     loaded_vlm = _load_stream_into_vllm_model(vllm_vlm, iter(gemma_vlm.named_parameters()))
-    assert loaded_vlm == len(list(gemma_vlm.named_parameters()))
-    assert len(vllm_vlm.received) == loaded_vlm
-    assert len(vllm_vlm.language_model.received) == 0
+    assert loaded_vlm > 0
+    assert len(vllm_vlm.received) == 0
+    assert len(vllm_vlm.language_model.received) == loaded_vlm
+    assert all(
+        not k.startswith(("model.vision_tower.", "vision_tower.", "model.multi_modal_projector."))
+        for k in vllm_vlm.language_model.received
+    )
+    assert "model.embed_tokens.weight" in vllm_vlm.language_model.received
+    assert "model.layers.0.self_attn.o_proj.weight" in vllm_vlm.language_model.received
 
     # 2) Real HF Gemma3ForCausalLM -> VLM-shaped vLLM: must route to vllm.language_model.load_weights!
     vllm_vlm2 = _FakeVllmGemma3VLM()

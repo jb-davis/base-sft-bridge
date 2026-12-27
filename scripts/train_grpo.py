@@ -887,19 +887,11 @@ def _load_stream_into_vllm_model(
     )
     stream_is_vlm = first_name.startswith(_VLM_WEIGHT_PREFIXES)
 
-    if has_lm_sub and stream_is_vlm:
-        # Both HF and vLLM are VLM wrappers (e.g., Gemma3ForConditionalGeneration):
-        # route directly to top-level vllm_model.load_weights so its hf_to_vllm_mapper runs.
-        target_model = vllm_model
-        adapted_stream: Iterator[tuple[str, torch.Tensor]] = full_stream
-    elif has_lm_sub and not stream_is_vlm:
-        # Causal-only HF weights -> vLLM VLM wrapper: load into its language_model submodule.
-        target_model = vllm_model.language_model
-        adapted_stream = full_stream
-    elif not has_lm_sub and stream_is_vlm:
-        # VLM HF weights -> plain causal vLLM model: skip vision/projector and strip VLM prefix.
-        target_model = vllm_model
+    # Always load text-only GRPO weights into the language_model submodule when vLLM wraps a VLM
+    # (e.g., Gemma3ForConditionalGeneration), skipping frozen vision_tower / projector tensors.
+    target_model = vllm_model.language_model if has_lm_sub else vllm_model
 
+    if stream_is_vlm:
         def _strip_vlm(
             it: Iterator[tuple[str, torch.Tensor]],
         ) -> Iterator[tuple[str, torch.Tensor]]:
@@ -908,9 +900,8 @@ def _load_stream_into_vllm_model(
                 if mapped is not None:
                     yield mapped, tensor
 
-        adapted_stream = _strip_vlm(full_stream)
+        adapted_stream: Iterator[tuple[str, torch.Tensor]] = _strip_vlm(full_stream)
     else:
-        target_model = vllm_model
         adapted_stream = full_stream
 
     streamed_count = 0
