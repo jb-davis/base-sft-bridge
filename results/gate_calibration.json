@@ -1,0 +1,1542 @@
+[
+  {
+    "label": "Qwen3-4B-Base",
+    "model_id": "Qwen/Qwen3-4B-Base",
+    "cache_path": "data_cache/sets_Qwen3-4B-Base_n20000.pt",
+    "set_source": "fs_blind",
+    "n_examples": 3000,
+    "force_singleton_ids": [
+      151643,
+      151644,
+      151645,
+      151646,
+      151647,
+      151648,
+      151649,
+      151650,
+      151651,
+      151652,
+      151653,
+      151654,
+      151655,
+      151656
+    ],
+    "band_low": 0.02,
+    "band_high": 0.1,
+    "band_min_alt": 0.3,
+    "grid": [
+      {
+        "tau_y": 0.0,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.4048293216649244,
+        "singleton_frac": 0.7628738824762351,
+        "support_gated_frac": 0.0,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.0,
+        "gold_dominated_open_frac": 0.5528477667165889,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.01,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.363214917087157,
+        "singleton_frac": 0.781513277979766,
+        "support_gated_frac": 0.0186393955035309,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.0186393955035309,
+        "gold_dominated_open_frac": 0.5147006095374687,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.02,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.345343241151858,
+        "singleton_frac": 0.789238347331304,
+        "support_gated_frac": 0.026364464855068995,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.026364464855068995,
+        "gold_dominated_open_frac": 0.4969128791789704,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.03,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.3311030006345437,
+        "singleton_frac": 0.7955289474669172,
+        "support_gated_frac": 0.03265506499068204,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.03265506499068204,
+        "gold_dominated_open_frac": 0.4814352853031825,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.05,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.3082228684683994,
+        "singleton_frac": 0.8055928631674786,
+        "support_gated_frac": 0.04271898069124356,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.04271898069124356,
+        "gold_dominated_open_frac": 0.45459063515800596,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.1,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.2640406943596985,
+        "singleton_frac": 0.8250765761099945,
+        "support_gated_frac": 0.062202693633759465,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.062202693633759465,
+        "gold_dominated_open_frac": 0.39432828096854133,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.15,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.2281885386954163,
+        "singleton_frac": 0.8416948323420582,
+        "support_gated_frac": 0.07882094986582316,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.07882094986582316,
+        "gold_dominated_open_frac": 0.3336339143344147,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.2,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.198455508387902,
+        "singleton_frac": 0.85538147915711,
+        "support_gated_frac": 0.09250759668087499,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.09250759668087499,
+        "gold_dominated_open_frac": 0.2787187172727601,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.0,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.2729556419989607,
+        "singleton_frac": 0.8312923192355532,
+        "support_gated_frac": 0.0,
+        "dominance_gated_frac": 0.06841843675931818,
+        "any_gated_frac": 0.06841843675931818,
+        "gold_dominated_open_frac": 0.3715077313603789,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.01,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.2729556419989607,
+        "singleton_frac": 0.8312923192355532,
+        "support_gated_frac": 0.0186393955035309,
+        "dominance_gated_frac": 0.06841843675931818,
+        "any_gated_frac": 0.06841843675931818,
+        "gold_dominated_open_frac": 0.3715077313603789,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.02,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.2729216952153315,
+        "singleton_frac": 0.8313097278425426,
+        "support_gated_frac": 0.026364464855068995,
+        "dominance_gated_frac": 0.06841843675931818,
+        "any_gated_frac": 0.06843584536630756,
+        "gold_dominated_open_frac": 0.37144287181180696,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.03,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.2726309714786088,
+        "singleton_frac": 0.8313959004471401,
+        "support_gated_frac": 0.03265506499068204,
+        "dominance_gated_frac": 0.06841843675931818,
+        "any_gated_frac": 0.068522017970905,
+        "gold_dominated_open_frac": 0.37112161980774594,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.05,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.269909135775819,
+        "singleton_frac": 0.8319773479205854,
+        "support_gated_frac": 0.04271898069124356,
+        "dominance_gated_frac": 0.06841843675931818,
+        "any_gated_frac": 0.06910346544435034,
+        "gold_dominated_open_frac": 0.3689453671373955,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.1,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.250848451983145,
+        "singleton_frac": 0.836563645431938,
+        "support_gated_frac": 0.062202693633759465,
+        "dominance_gated_frac": 0.06841843675931818,
+        "any_gated_frac": 0.07368976295570293,
+        "gold_dominated_open_frac": 0.35175884749553965,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.15,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.225170756673807,
+        "singleton_frac": 0.8447126143636675,
+        "support_gated_frac": 0.07882094986582316,
+        "dominance_gated_frac": 0.06841843675931818,
+        "any_gated_frac": 0.08183873188743246,
+        "gold_dominated_open_frac": 0.3206840692140827,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.2,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.198455508387902,
+        "singleton_frac": 0.85538147915711,
+        "support_gated_frac": 0.09250759668087499,
+        "dominance_gated_frac": 0.06841843675931818,
+        "any_gated_frac": 0.09250759668087499,
+        "gold_dominated_open_frac": 0.2787187172727601,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.0,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.210012212137803,
+        "singleton_frac": 0.8640283342487359,
+        "support_gated_frac": 0.0,
+        "dominance_gated_frac": 0.10115445177250085,
+        "any_gated_frac": 0.10115445177250085,
+        "gold_dominated_open_frac": 0.22019435126622794,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.01,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.210012212137803,
+        "singleton_frac": 0.8640283342487359,
+        "support_gated_frac": 0.0186393955035309,
+        "dominance_gated_frac": 0.10115445177250085,
+        "any_gated_frac": 0.10115445177250085,
+        "gold_dominated_open_frac": 0.22019435126622794,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.02,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.210012212137803,
+        "singleton_frac": 0.8640283342487359,
+        "support_gated_frac": 0.026364464855068995,
+        "dominance_gated_frac": 0.10115445177250085,
+        "any_gated_frac": 0.10115445177250085,
+        "gold_dominated_open_frac": 0.22019435126622794,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.03,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.210010471277104,
+        "singleton_frac": 0.8640300751094349,
+        "support_gated_frac": 0.03265506499068204,
+        "dominance_gated_frac": 0.10115445177250085,
+        "any_gated_frac": 0.10115619263319978,
+        "gold_dominated_open_frac": 0.2201843671980027,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.05,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2098511825231513,
+        "singleton_frac": 0.8640788192090051,
+        "support_gated_frac": 0.04271898069124356,
+        "dominance_gated_frac": 0.10115445177250085,
+        "any_gated_frac": 0.10120493673277005,
+        "gold_dominated_open_frac": 0.21990470945348822,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.1,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2060543653387672,
+        "singleton_frac": 0.8649179140658934,
+        "support_gated_frac": 0.062202693633759465,
+        "dominance_gated_frac": 0.10115445177250085,
+        "any_gated_frac": 0.10204403158965825,
+        "gold_dominated_open_frac": 0.2156904439719054,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.15,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.1956022377023423,
+        "singleton_frac": 0.867277650743304,
+        "support_gated_frac": 0.07882094986582316,
+        "dominance_gated_frac": 0.10115445177250085,
+        "any_gated_frac": 0.10440376826706892,
+        "gold_dominated_open_frac": 0.2051889112599112,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      },
+      {
+        "tau_y": 0.2,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.1805176797460433,
+        "singleton_frac": 0.8713112249827437,
+        "support_gated_frac": 0.09250759668087499,
+        "dominance_gated_frac": 0.10115445177250085,
+        "any_gated_frac": 0.10843734250650865,
+        "gold_dominated_open_frac": 0.18943488112550305,
+        "eos_forced_frac": 0.002611291048407243,
+        "total_tokens": 1148857
+      }
+    ],
+    "transition_band_samples": [
+      {
+        "example_idx": 0,
+        "token_pos": 41,
+        "context": "' the number of nickels by 2'",
+        "y_star": "'.\\n\\n'",
+        "q0": 0.0484,
+        "max_alt": 0.5894,
+        "alternatives": [
+          {
+            "token": "':\\n'",
+            "score": 0.5894
+          },
+          {
+            "token": "':\\n\\n'",
+            "score": 0.2786
+          }
+        ]
+      },
+      {
+        "example_idx": 0,
+        "token_pos": 184,
+        "context": "'0 more dimes than pennies\\n\\n'",
+        "y_star": "'Tom'",
+        "q0": 0.0356,
+        "max_alt": 0.5566,
+        "alternatives": [
+          {
+            "token": "'Therefore'",
+            "score": 0.5566
+          },
+          {
+            "token": "'Thus'",
+            "score": 0.2629
+          }
+        ]
+      },
+      {
+        "example_idx": 1,
+        "token_pos": 17,
+        "context": "'othety centered at $R$ with'",
+        "y_star": "' scale'",
+        "q0": 0.0867,
+        "max_alt": 0.6411,
+        "alternatives": [
+          {
+            "token": "' a'",
+            "score": 0.6411
+          },
+          {
+            "token": "' ratio'",
+            "score": 0.2358
+          }
+        ]
+      },
+      {
+        "example_idx": 1,
+        "token_pos": 26,
+        "context": "' factor $\\\\frac{1}{3}$'",
+        "y_star": "' is'",
+        "q0": 0.0974,
+        "max_alt": 0.6348,
+        "alternatives": [
+          {
+            "token": "' maps'",
+            "score": 0.6348
+          },
+          {
+            "token": "' transforms'",
+            "score": 0.1819
+          }
+        ]
+      },
+      {
+        "example_idx": 2,
+        "token_pos": 112,
+        "context": "'Total weight = 20 pounds\\n\\n'",
+        "y_star": "'Die'",
+        "q0": 0.0726,
+        "max_alt": 0.689,
+        "alternatives": [
+          {
+            "token": "'Therefore'",
+            "score": 0.689
+          }
+        ]
+      },
+      {
+        "example_idx": 3,
+        "token_pos": 3,
+        "context": "'Since the function'",
+        "y_star": "' satisfies'",
+        "q0": 0.0256,
+        "max_alt": 0.5825,
+        "alternatives": [
+          {
+            "token": "' $$'",
+            "score": 0.5825
+          },
+          {
+            "token": "' $'",
+            "score": 0.2754
+          }
+        ]
+      },
+      {
+        "example_idx": 3,
+        "token_pos": 52,
+        "context": "' it implies that the function is strictly decreasing'",
+        "y_star": "'.\\n\\n'",
+        "q0": 0.084,
+        "max_alt": 0.3765,
+        "alternatives": [
+          {
+            "token": "' over'",
+            "score": 0.3765
+          },
+          {
+            "token": "'.'",
+            "score": 0.2284
+          },
+          {
+            "token": "' on'",
+            "score": 0.1385
+          }
+        ]
+      },
+      {
+        "example_idx": 4,
+        "token_pos": 0,
+        "context": "''",
+        "y_star": "'1'",
+        "q0": 0.0211,
+        "max_alt": 0.6167,
+        "alternatives": [
+          {
+            "token": "'To'",
+            "score": 0.6167
+          }
+        ]
+      },
+      {
+        "example_idx": 4,
+        "token_pos": 50,
+        "context": "'}{4}$ by setting the second derivative'",
+        "y_star": "' to'",
+        "q0": 0.0775,
+        "max_alt": 0.5723,
+        "alternatives": [
+          {
+            "token": "' equal'",
+            "score": 0.5723
+          },
+          {
+            "token": "' $'",
+            "score": 0.2703
+          }
+        ]
+      },
+      {
+        "example_idx": 5,
+        "token_pos": 0,
+        "context": "''",
+        "y_star": "'Let'",
+        "q0": 0.0359,
+        "max_alt": 0.8184,
+        "alternatives": [
+          {
+            "token": "'To'",
+            "score": 0.8184
+          }
+        ]
+      },
+      {
+        "example_idx": 5,
+        "token_pos": 1,
+        "context": "'Let'",
+        "y_star": "' $'",
+        "q0": 0.0322,
+        "max_alt": 0.8306,
+        "alternatives": [
+          {
+            "token": "\"'s\"",
+            "score": 0.8306
+          }
+        ]
+      },
+      {
+        "example_idx": 6,
+        "token_pos": 3,
+        "context": "'To analyze the'",
+        "y_star": "' problem'",
+        "q0": 0.0227,
+        "max_alt": 0.4561,
+        "alternatives": [
+          {
+            "token": "' given'",
+            "score": 0.4561
+          },
+          {
+            "token": "' function'",
+            "score": 0.3552
+          },
+          {
+            "token": "' properties'",
+            "score": 0.1306
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "label": "gemma-3-4b-pt",
+    "model_id": "google/gemma-3-4b-pt",
+    "cache_path": "data_cache/sets_gemma-3-4b-pt_n20000.pt",
+    "set_source": "fs_blind",
+    "n_examples": 3000,
+    "force_singleton_ids": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      255999,
+      256000,
+      262144
+    ],
+    "band_low": 0.02,
+    "band_high": 0.1,
+    "band_min_alt": 0.3,
+    "grid": [
+      {
+        "tau_y": 0.0,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.5228975127639415,
+        "singleton_frac": 0.711405476225552,
+        "support_gated_frac": 0.0,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.0,
+        "gold_dominated_open_frac": 0.5901549223877802,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.01,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.4568972355617311,
+        "singleton_frac": 0.7396522071136363,
+        "support_gated_frac": 0.028246730888084402,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.028246730888084402,
+        "gold_dominated_open_frac": 0.5456883129928181,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.02,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.4303215632809934,
+        "singleton_frac": 0.7510846190256604,
+        "support_gated_frac": 0.03967914280010844,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.03967914280010844,
+        "gold_dominated_open_frac": 0.524822272806864,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.03,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.4097580408254349,
+        "singleton_frac": 0.7598443832120065,
+        "support_gated_frac": 0.048438906986454575,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.048438906986454575,
+        "gold_dominated_open_frac": 0.5074899909619203,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.05,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.376546949598885,
+        "singleton_frac": 0.7738675025737092,
+        "support_gated_frac": 0.06246202634815726,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.06246202634815726,
+        "gold_dominated_open_frac": 0.4769480444386193,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.1,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.3142758266597045,
+        "singleton_frac": 0.8003533892328734,
+        "support_gated_frac": 0.08894791300732145,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.08894791300732145,
+        "gold_dominated_open_frac": 0.40830895515871285,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.15,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.2673615318298745,
+        "singleton_frac": 0.8211017131619619,
+        "support_gated_frac": 0.10969623693641,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.10969623693641,
+        "gold_dominated_open_frac": 0.3439004424347555,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.2,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.2283135034959731,
+        "singleton_frac": 0.8387458953587807,
+        "support_gated_frac": 0.1273404191332288,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.1273404191332288,
+        "gold_dominated_open_frac": 0.28287393168168573,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.0,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3359804110438058,
+        "singleton_frac": 0.803810571515991,
+        "support_gated_frac": 0.0,
+        "dominance_gated_frac": 0.09240509529043905,
+        "any_gated_frac": 0.09240509529043905,
+        "gold_dominated_open_frac": 0.39711815305868553,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.01,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3359804110438058,
+        "singleton_frac": 0.803810571515991,
+        "support_gated_frac": 0.028246730888084402,
+        "dominance_gated_frac": 0.09240509529043905,
+        "any_gated_frac": 0.09240509529043905,
+        "gold_dominated_open_frac": 0.39711815305868553,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.02,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3359385692007424,
+        "singleton_frac": 0.8038297490273951,
+        "support_gated_frac": 0.03967914280010844,
+        "dominance_gated_frac": 0.09240509529043905,
+        "any_gated_frac": 0.09242427280184314,
+        "gold_dominated_open_frac": 0.39705921561308555,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.03,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3354111876371302,
+        "singleton_frac": 0.8039666067224152,
+        "support_gated_frac": 0.048438906986454575,
+        "dominance_gated_frac": 0.09240509529043905,
+        "any_gated_frac": 0.09256113049686317,
+        "gold_dominated_open_frac": 0.39663828178846966,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.05,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3308295058216824,
+        "singleton_frac": 0.8049708109559379,
+        "support_gated_frac": 0.06246202634815726,
+        "dominance_gated_frac": 0.09240509529043905,
+        "any_gated_frac": 0.09356533473038599,
+        "gold_dominated_open_frac": 0.3935315755833963,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.1,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3007922927325077,
+        "singleton_frac": 0.8122155517413616,
+        "support_gated_frac": 0.08894791300732145,
+        "dominance_gated_frac": 0.09240509529043905,
+        "any_gated_frac": 0.10081007551580969,
+        "gold_dominated_open_frac": 0.37093240244728953,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.15,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.264627864749729,
+        "singleton_frac": 0.8238310217167882,
+        "support_gated_frac": 0.10969623693641,
+        "dominance_gated_frac": 0.09240509529043905,
+        "any_gated_frac": 0.11242554549123632,
+        "gold_dominated_open_frac": 0.3337357803431026,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.2,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.2283135034959731,
+        "singleton_frac": 0.8387458953587807,
+        "support_gated_frac": 0.1273404191332288,
+        "dominance_gated_frac": 0.09240509529043905,
+        "any_gated_frac": 0.1273404191332288,
+        "gold_dominated_open_frac": 0.28287393168168573,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.0,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2580377744672357,
+        "singleton_frac": 0.841759379764413,
+        "support_gated_frac": 0.0,
+        "dominance_gated_frac": 0.13035390353886106,
+        "any_gated_frac": 0.13035390353886106,
+        "gold_dominated_open_frac": 0.25253677078168896,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.01,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2580377744672357,
+        "singleton_frac": 0.841759379764413,
+        "support_gated_frac": 0.028246730888084402,
+        "dominance_gated_frac": 0.13035390353886106,
+        "any_gated_frac": 0.13035390353886106,
+        "gold_dominated_open_frac": 0.25253677078168896,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.02,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2580377744672357,
+        "singleton_frac": 0.841759379764413,
+        "support_gated_frac": 0.03967914280010844,
+        "dominance_gated_frac": 0.13035390353886106,
+        "any_gated_frac": 0.13035390353886106,
+        "gold_dominated_open_frac": 0.25253677078168896,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.03,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2580369027621718,
+        "singleton_frac": 0.8417602514694769,
+        "support_gated_frac": 0.048438906986454575,
+        "dominance_gated_frac": 0.13035390353886106,
+        "any_gated_frac": 0.13035477524392486,
+        "gold_dominated_open_frac": 0.25253265318489054,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.05,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2578320520721737,
+        "singleton_frac": 0.8418265010543273,
+        "support_gated_frac": 0.06246202634815726,
+        "dominance_gated_frac": 0.13035390353886106,
+        "any_gated_frac": 0.13042102482877532,
+        "gold_dominated_open_frac": 0.25221958303252084,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.1,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2510153184730866,
+        "singleton_frac": 0.8432848636261013,
+        "support_gated_frac": 0.08894791300732145,
+        "dominance_gated_frac": 0.13035390353886106,
+        "any_gated_frac": 0.13187938740054936,
+        "gold_dominated_open_frac": 0.2462175992880187,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.15,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2343657517540885,
+        "singleton_frac": 0.8470977015752582,
+        "support_gated_frac": 0.10969623693641,
+        "dominance_gated_frac": 0.13035390353886106,
+        "any_gated_frac": 0.1356922253497063,
+        "gold_dominated_open_frac": 0.2323523710705449,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      },
+      {
+        "tau_y": 0.2,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2121355292165028,
+        "singleton_frac": 0.8532336335195004,
+        "support_gated_frac": 0.1273404191332288,
+        "dominance_gated_frac": 0.13035390353886106,
+        "any_gated_frac": 0.14182815729394854,
+        "gold_dominated_open_frac": 0.2120843158101053,
+        "eos_forced_frac": 0.0026151151914656588,
+        "total_tokens": 1147177
+      }
+    ],
+    "transition_band_samples": [
+      {
+        "example_idx": 0,
+        "token_pos": 9,
+        "context": "' has 100 nickels,'",
+        "y_star": "' and'",
+        "q0": 0.0706,
+        "max_alt": 0.4604,
+        "alternatives": [
+          {
+            "token": "' which'",
+            "score": 0.4604
+          },
+          {
+            "token": "' so'",
+            "score": 0.2465
+          }
+        ]
+      },
+      {
+        "example_idx": 0,
+        "token_pos": 163,
+        "context": "' 40 pennies = 10'",
+        "y_star": "' more'",
+        "q0": 0.0753,
+        "max_alt": 0.917,
+        "alternatives": [
+          {
+            "token": "' dimes'",
+            "score": 0.917
+          }
+        ]
+      },
+      {
+        "example_idx": 1,
+        "token_pos": 0,
+        "context": "''",
+        "y_star": "'1'",
+        "q0": 0.0405,
+        "max_alt": 0.384,
+        "alternatives": [
+          {
+            "token": "'To'",
+            "score": 0.384
+          },
+          {
+            "token": "'The'",
+            "score": 0.1814
+          },
+          {
+            "token": "'Let'",
+            "score": 0.1246
+          }
+        ]
+      },
+      {
+        "example_idx": 1,
+        "token_pos": 29,
+        "context": "'{1}{3}$ is applied to'",
+        "y_star": "' point'",
+        "q0": 0.0541,
+        "max_alt": 0.3115,
+        "alternatives": [
+          {
+            "token": "' the'",
+            "score": 0.3115
+          },
+          {
+            "token": "' circle'",
+            "score": 0.2426
+          },
+          {
+            "token": "' $\\\\'",
+            "score": 0.0787
+          }
+        ]
+      },
+      {
+        "example_idx": 2,
+        "token_pos": 6,
+        "context": "'To find the total weight of'",
+        "y_star": "' the'",
+        "q0": 0.0935,
+        "max_alt": 0.8872,
+        "alternatives": [
+          {
+            "token": "' fruit'",
+            "score": 0.8872
+          }
+        ]
+      },
+      {
+        "example_idx": 3,
+        "token_pos": 58,
+        "context": "'\\n\\nFor $x < 0$,'",
+        "y_star": "' we'",
+        "q0": 0.0583,
+        "max_alt": 0.71,
+        "alternatives": [
+          {
+            "token": "' the'",
+            "score": 0.71
+          }
+        ]
+      },
+      {
+        "example_idx": 3,
+        "token_pos": 187,
+        "context": "'{1}{4}$.\\n\\nHowever,'",
+        "y_star": "' we'",
+        "q0": 0.0944,
+        "max_alt": 0.3733,
+        "alternatives": [
+          {
+            "token": "' since'",
+            "score": 0.3733
+          },
+          {
+            "token": "' the'",
+            "score": 0.1212
+          }
+        ]
+      },
+      {
+        "example_idx": 4,
+        "token_pos": 0,
+        "context": "''",
+        "y_star": "'1'",
+        "q0": 0.0643,
+        "max_alt": 0.4749,
+        "alternatives": [
+          {
+            "token": "'To'",
+            "score": 0.4749
+          }
+        ]
+      },
+      {
+        "example_idx": 4,
+        "token_pos": 44,
+        "context": "'3x-\\\\frac{1}{4'",
+        "y_star": "'}$'",
+        "q0": 0.0643,
+        "max_alt": 0.8882,
+        "alternatives": [
+          {
+            "token": "'}$.'",
+            "score": 0.8882
+          }
+        ]
+      },
+      {
+        "example_idx": 5,
+        "token_pos": 0,
+        "context": "''",
+        "y_star": "'Let'",
+        "q0": 0.085,
+        "max_alt": 0.6279,
+        "alternatives": [
+          {
+            "token": "'To'",
+            "score": 0.6279
+          }
+        ]
+      },
+      {
+        "example_idx": 5,
+        "token_pos": 1,
+        "context": "'Let'",
+        "y_star": "' $'",
+        "q0": 0.0368,
+        "max_alt": 0.8374,
+        "alternatives": [
+          {
+            "token": "\"'\"",
+            "score": 0.8374
+          }
+        ]
+      },
+      {
+        "example_idx": 6,
+        "token_pos": 1,
+        "context": "'To'",
+        "y_star": "' analyze'",
+        "q0": 0.0751,
+        "max_alt": 0.4895,
+        "alternatives": [
+          {
+            "token": "' solve'",
+            "score": 0.4895
+          },
+          {
+            "token": "' determine'",
+            "score": 0.2041
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "label": "Llama-3.1-8B",
+    "model_id": "meta-llama/Llama-3.1-8B",
+    "cache_path": "data_cache/sets_Llama-3.1-8B_n20000.pt",
+    "set_source": "fs_blind",
+    "n_examples": 3000,
+    "force_singleton_ids": [
+      128000,
+      128001
+    ],
+    "band_low": 0.02,
+    "band_high": 0.1,
+    "band_min_alt": 0.3,
+    "grid": [
+      {
+        "tau_y": 0.0,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.5647644654396589,
+        "singleton_frac": 0.6915704794404023,
+        "support_gated_frac": 0.0,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.0,
+        "gold_dominated_open_frac": 0.6046134943542479,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.01,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.484292145127419,
+        "singleton_frac": 0.7255407802934629,
+        "support_gated_frac": 0.0339703008530606,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.0339703008530606,
+        "gold_dominated_open_frac": 0.5556758104083854,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.02,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.453404816277372,
+        "singleton_frac": 0.7385045650489089,
+        "support_gated_frac": 0.04693408560850666,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.04693408560850666,
+        "gold_dominated_open_frac": 0.5336481862680977,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.03,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.4306340300700038,
+        "singleton_frac": 0.7481702448644888,
+        "support_gated_frac": 0.05659976542408643,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.05659976542408643,
+        "gold_dominated_open_frac": 0.5157487632609877,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.05,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.3954800479953482,
+        "singleton_frac": 0.763083728118775,
+        "support_gated_frac": 0.07151324867837267,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.07151324867837267,
+        "gold_dominated_open_frac": 0.4852659574468085,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.1,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.3299482150717274,
+        "singleton_frac": 0.7914191662743566,
+        "support_gated_frac": 0.09984868683395427,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.09984868683395427,
+        "gold_dominated_open_frac": 0.41600459172884635,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.15,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.2801093847468048,
+        "singleton_frac": 0.813717380130898,
+        "support_gated_frac": 0.12214690069049572,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.12214690069049572,
+        "gold_dominated_open_frac": 0.34948707169399224,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.2,
+        "alpha_y": 0.0,
+        "mean_set_size": 1.2382601776331956,
+        "singleton_frac": 0.832569866446553,
+        "support_gated_frac": 0.14099938700615064,
+        "dominance_gated_frac": 0.0,
+        "any_gated_frac": 0.14099938700615064,
+        "gold_dominated_open_frac": 0.2868955135614634,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.0,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3499150719975228,
+        "singleton_frac": 0.795946859464184,
+        "support_gated_frac": 0.0,
+        "dominance_gated_frac": 0.10437638002378163,
+        "any_gated_frac": 0.10437638002378163,
+        "gold_dominated_open_frac": 0.4023670988261554,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.01,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3499150719975228,
+        "singleton_frac": 0.795946859464184,
+        "support_gated_frac": 0.0339703008530606,
+        "dominance_gated_frac": 0.10437638002378163,
+        "any_gated_frac": 0.10437638002378163,
+        "gold_dominated_open_frac": 0.4023670988261554,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.02,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3498556629019902,
+        "singleton_frac": 0.7959765640119503,
+        "support_gated_frac": 0.04693408560850666,
+        "dominance_gated_frac": 0.10437638002378163,
+        "any_gated_frac": 0.1044060845715479,
+        "gold_dominated_open_frac": 0.40228008717980396,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.03,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3493731890352414,
+        "singleton_frac": 0.7961223863373482,
+        "support_gated_frac": 0.05659976542408643,
+        "dominance_gated_frac": 0.10437638002378163,
+        "any_gated_frac": 0.10455190689694592,
+        "gold_dominated_open_frac": 0.40185257134783836,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.05,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3449220075593573,
+        "singleton_frac": 0.7971242397211012,
+        "support_gated_frac": 0.07151324867837267,
+        "dominance_gated_frac": 0.10437638002378163,
+        "any_gated_frac": 0.10555376028069897,
+        "gold_dominated_open_frac": 0.39889876343823627,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.1,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.3150617359517742,
+        "singleton_frac": 0.8044486610900129,
+        "support_gated_frac": 0.09984868683395427,
+        "dominance_gated_frac": 0.10437638002378163,
+        "any_gated_frac": 0.11287818164961055,
+        "gold_dominated_open_frac": 0.37709324912771697,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.15,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.2771569327264005,
+        "singleton_frac": 0.8166653314622468,
+        "support_gated_frac": 0.12214690069049572,
+        "dominance_gated_frac": 0.10437638002378163,
+        "any_gated_frac": 0.12509485202184453,
+        "gold_dominated_open_frac": 0.33902707267496096,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.2,
+        "alpha_y": 0.25,
+        "mean_set_size": 1.2382601776331956,
+        "singleton_frac": 0.832569866446553,
+        "support_gated_frac": 0.14099938700615064,
+        "dominance_gated_frac": 0.10437638002378163,
+        "any_gated_frac": 0.14099938700615064,
+        "gold_dominated_open_frac": 0.2868955135614634,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.0,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2677630945297724,
+        "singleton_frac": 0.8359714872346956,
+        "support_gated_frac": 0.0,
+        "dominance_gated_frac": 0.1444010077942933,
+        "any_gated_frac": 0.1444010077942933,
+        "gold_dominated_open_frac": 0.2565385839561863,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.01,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2677630945297724,
+        "singleton_frac": 0.8359714872346956,
+        "support_gated_frac": 0.0339703008530606,
+        "dominance_gated_frac": 0.1444010077942933,
+        "any_gated_frac": 0.1444010077942933,
+        "gold_dominated_open_frac": 0.2565385839561863,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.02,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2677630945297724,
+        "singleton_frac": 0.8359714872346956,
+        "support_gated_frac": 0.04693408560850666,
+        "dominance_gated_frac": 0.1444010077942933,
+        "any_gated_frac": 0.1444010077942933,
+        "gold_dominated_open_frac": 0.2565385839561863,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.03,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2677603941163391,
+        "singleton_frac": 0.8359741876481289,
+        "support_gated_frac": 0.05659976542408643,
+        "dominance_gated_frac": 0.1444010077942933,
+        "any_gated_frac": 0.1444037082077266,
+        "gold_dominated_open_frac": 0.25652634409487274,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.05,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2675092556670426,
+        "singleton_frac": 0.8360651015670499,
+        "support_gated_frac": 0.07151324867837267,
+        "dominance_gated_frac": 0.1444010077942933,
+        "any_gated_frac": 0.1444946221266476,
+        "gold_dominated_open_frac": 0.25611403345010486,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.1,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2615098371560687,
+        "singleton_frac": 0.8374234095239981,
+        "support_gated_frac": 0.09984868683395427,
+        "dominance_gated_frac": 0.1444010077942933,
+        "any_gated_frac": 0.1458529300835958,
+        "gold_dominated_open_frac": 0.25075160702717963,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.15,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2449031946791054,
+        "singleton_frac": 0.841236393291813,
+        "support_gated_frac": 0.12214690069049572,
+        "dominance_gated_frac": 0.1444010077942933,
+        "any_gated_frac": 0.14966591385141065,
+        "gold_dominated_open_frac": 0.23673154663022958,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      },
+      {
+        "tau_y": 0.2,
+        "alpha_y": 0.5,
+        "mean_set_size": 1.2212007658372497,
+        "singleton_frac": 0.8477695935247687,
+        "support_gated_frac": 0.14099938700615064,
+        "dominance_gated_frac": 0.1444010077942933,
+        "any_gated_frac": 0.15619911408436632,
+        "gold_dominated_open_frac": 0.21569427444580444,
+        "eos_forced_frac": 0.0027004134332966378,
+        "total_tokens": 1110941
+      }
+    ],
+    "transition_band_samples": [
+      {
+        "example_idx": 0,
+        "token_pos": 8,
+        "context": "'Tommy has 100 nickels,'",
+        "y_star": "' and'",
+        "q0": 0.0977,
+        "max_alt": 0.438,
+        "alternatives": [
+          {
+            "token": "' which'",
+            "score": 0.438
+          },
+          {
+            "token": "' so'",
+            "score": 0.2656
+          }
+        ]
+      },
+      {
+        "example_idx": 0,
+        "token_pos": 9,
+        "context": "'my has 100 nickels, and'",
+        "y_star": "' since'",
+        "q0": 0.0803,
+        "max_alt": 0.3596,
+        "alternatives": [
+          {
+            "token": "' we'",
+            "score": 0.3596
+          },
+          {
+            "token": "' he'",
+            "score": 0.3174
+          }
+        ]
+      },
+      {
+        "example_idx": 1,
+        "token_pos": 0,
+        "context": "''",
+        "y_star": "'1'",
+        "q0": 0.0356,
+        "max_alt": 0.7163,
+        "alternatives": [
+          {
+            "token": "'To'",
+            "score": 0.7163
+          }
+        ]
+      },
+      {
+        "example_idx": 1,
+        "token_pos": 29,
+        "context": "'{1}{3}$ is applied to'",
+        "y_star": "' point'",
+        "q0": 0.0957,
+        "max_alt": 0.5508,
+        "alternatives": [
+          {
+            "token": "' the'",
+            "score": 0.5508
+          },
+          {
+            "token": "' $'",
+            "score": 0.1392
+          }
+        ]
+      },
+      {
+        "example_idx": 2,
+        "token_pos": 6,
+        "context": "'To find the total weight of'",
+        "y_star": "' the'",
+        "q0": 0.0329,
+        "max_alt": 0.9619,
+        "alternatives": [
+          {
+            "token": "' fruit'",
+            "score": 0.9619
+          }
+        ]
+      },
+      {
+        "example_idx": 2,
+        "token_pos": 17,
+        "context": "' can carry in his bookbag, we'",
+        "y_star": "' need'",
+        "q0": 0.0782,
+        "max_alt": 0.45,
+        "alternatives": [
+          {
+            "token": "' start'",
+            "score": 0.45
+          },
+          {
+            "token": "' first'",
+            "score": 0.1655
+          }
+        ]
+      },
+      {
+        "example_idx": 3,
+        "token_pos": 4,
+        "context": "'Since the function satisfies'",
+        "y_star": "' $$'",
+        "q0": 0.0336,
+        "max_alt": 0.7637,
+        "alternatives": [
+          {
+            "token": "' the'",
+            "score": 0.7637
+          }
+        ]
+      },
+      {
+        "example_idx": 3,
+        "token_pos": 52,
+        "context": "' it implies that the function is strictly decreasing'",
+        "y_star": "'.\\n\\n'",
+        "q0": 0.0491,
+        "max_alt": 0.3201,
+        "alternatives": [
+          {
+            "token": "' for'",
+            "score": 0.3201
+          },
+          {
+            "token": "'.'",
+            "score": 0.22
+          },
+          {
+            "token": "' on'",
+            "score": 0.1177
+          }
+        ]
+      },
+      {
+        "example_idx": 4,
+        "token_pos": 0,
+        "context": "''",
+        "y_star": "'1'",
+        "q0": 0.0605,
+        "max_alt": 0.5737,
+        "alternatives": [
+          {
+            "token": "'To'",
+            "score": 0.5737
+          }
+        ]
+      },
+      {
+        "example_idx": 4,
+        "token_pos": 46,
+        "context": "'-\\\\frac{1}{4}$ by'",
+        "y_star": "' setting'",
+        "q0": 0.097,
+        "max_alt": 0.5581,
+        "alternatives": [
+          {
+            "token": "' solving'",
+            "score": 0.5581
+          },
+          {
+            "token": "' finding'",
+            "score": 0.2637
+          }
+        ]
+      },
+      {
+        "example_idx": 5,
+        "token_pos": 0,
+        "context": "''",
+        "y_star": "'Let'",
+        "q0": 0.02,
+        "max_alt": 0.8511,
+        "alternatives": [
+          {
+            "token": "'To'",
+            "score": 0.8511
+          }
+        ]
+      },
+      {
+        "example_idx": 5,
+        "token_pos": 15,
+        "context": "' number of $n$-digit numbers'",
+        "y_star": "' formed'",
+        "q0": 0.0366,
+        "max_alt": 0.5718,
+        "alternatives": [
+          {
+            "token": "' that'",
+            "score": 0.5718
+          },
+          {
+            "token": "' using'",
+            "score": 0.2384
+          }
+        ]
+      }
+    ]
+  }
+]

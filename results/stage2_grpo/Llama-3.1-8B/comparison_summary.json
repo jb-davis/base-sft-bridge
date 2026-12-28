@@ -1,0 +1,662 @@
+{
+  "output_root": "outputs/grpo_runs/Llama-3.1-8B",
+  "eval_dir": "outputs/grpo_runs/Llama-3.1-8B/eval",
+  "benchmarks": [
+    "math500",
+    "amc23",
+    "minervamath",
+    "mmlu_pro"
+  ],
+  "arms": [
+    {
+      "arm": "base_0shot",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Llama-3.1-8B/base_0shot/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.24,
+          "lenient_acc": 0.242,
+          "boxed_valid_rate": 0.944,
+          "mean_gen_tokens": 302.482,
+          "pass_at_k": 0.24
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.084375,
+          "lenient_acc": 0.0875,
+          "boxed_valid_rate": 0.9265625,
+          "mean_gen_tokens": 343.40625,
+          "pass_at_k": 0.425,
+          "lenient_pass_at_k": 0.45,
+          "pass_at_k_curve": {
+            "1": 0.084375,
+            "2": 0.14208333333333337,
+            "4": 0.22531593406593414,
+            "8": 0.32641025641025645,
+            "16": 0.425
+          },
+          "mean_unique_boxed": 9.15
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.09191176470588236,
+          "lenient_acc": 0.09191176470588236,
+          "boxed_valid_rate": 0.8897058823529411,
+          "mean_gen_tokens": 576.6029411764706,
+          "pass_at_k": 0.09191176470588236
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.282,
+          "lenient_acc": 0.298,
+          "boxed_valid_rate": 0.836,
+          "mean_gen_tokens": 376.57,
+          "pass_at_k": 0.282
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "final_loss": 6.532669067382812e-05,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "sft",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Llama-3.1-8B/sft/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.326,
+          "lenient_acc": 0.328,
+          "boxed_valid_rate": 0.984,
+          "mean_gen_tokens": 271.524,
+          "pass_at_k": 0.326
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.096875,
+          "lenient_acc": 0.096875,
+          "boxed_valid_rate": 0.9609375,
+          "mean_gen_tokens": 387.1546875,
+          "pass_at_k": 0.375,
+          "lenient_pass_at_k": 0.375,
+          "pass_at_k_curve": {
+            "1": 0.096875,
+            "2": 0.153125,
+            "4": 0.22493131868131871,
+            "8": 0.30624125874125874,
+            "16": 0.375
+          },
+          "mean_unique_boxed": 9.525
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.12867647058823528,
+          "lenient_acc": 0.12867647058823528,
+          "boxed_valid_rate": 0.9338235294117647,
+          "mean_gen_tokens": 374.19485294117646,
+          "pass_at_k": 0.12867647058823528
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.346,
+          "lenient_acc": 0.352,
+          "boxed_valid_rate": 0.968,
+          "mean_gen_tokens": 306.208,
+          "pass_at_k": 0.346
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "final_loss": -0.0010068416595458984,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "dft",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Llama-3.1-8B/dft/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.212,
+          "lenient_acc": 0.214,
+          "boxed_valid_rate": 0.954,
+          "mean_gen_tokens": 509.148,
+          "pass_at_k": 0.212
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.1,
+          "lenient_acc": 0.1,
+          "boxed_valid_rate": 0.8703125,
+          "mean_gen_tokens": 645.6140625,
+          "pass_at_k": 0.375,
+          "lenient_pass_at_k": 0.375,
+          "pass_at_k_curve": {
+            "1": 0.1,
+            "2": 0.164375,
+            "4": 0.24135989010989012,
+            "8": 0.3186693861693862,
+            "16": 0.375
+          },
+          "mean_unique_boxed": 5.925
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.10294117647058823,
+          "lenient_acc": 0.10294117647058823,
+          "boxed_valid_rate": 0.9485294117647058,
+          "mean_gen_tokens": 562.8970588235294,
+          "pass_at_k": 0.10294117647058823
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.336,
+          "lenient_acc": 0.344,
+          "boxed_valid_rate": 0.984,
+          "mean_gen_tokens": 445.796,
+          "pass_at_k": 0.336
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "final_loss": -0.002535581588745117,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "set_nll_fs_blind_ty005_ay100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Llama-3.1-8B/set_nll_fs_blind_ty005_ay100/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.28,
+          "lenient_acc": 0.28,
+          "boxed_valid_rate": 0.988,
+          "mean_gen_tokens": 440.944,
+          "pass_at_k": 0.28
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.1140625,
+          "lenient_acc": 0.1140625,
+          "boxed_valid_rate": 1.0,
+          "mean_gen_tokens": 524.2921875,
+          "pass_at_k": 0.45,
+          "lenient_pass_at_k": 0.45,
+          "pass_at_k_curve": {
+            "1": 0.1140625,
+            "2": 0.18291666666666667,
+            "4": 0.2618131868131868,
+            "8": 0.3487393162393162,
+            "16": 0.45
+          },
+          "mean_unique_boxed": 8.85
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.14705882352941177,
+          "lenient_acc": 0.14705882352941177,
+          "boxed_valid_rate": 0.9522058823529411,
+          "mean_gen_tokens": 574.7830882352941,
+          "pass_at_k": 0.14705882352941177
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.328,
+          "lenient_acc": 0.348,
+          "boxed_valid_rate": 0.962,
+          "mean_gen_tokens": 549.706,
+          "pass_at_k": 0.328
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "final_loss": -0.0001049041748046875,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "set_nll_fs_blind_ty005_ay100_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Llama-3.1-8B/set_nll_fs_blind_ty005_ay100/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.296,
+          "lenient_acc": 0.296,
+          "boxed_valid_rate": 0.984,
+          "mean_gen_tokens": 471.75,
+          "pass_at_k": 0.296
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.125,
+          "lenient_acc": 0.125,
+          "boxed_valid_rate": 0.9796875,
+          "mean_gen_tokens": 553.3,
+          "pass_at_k": 0.55,
+          "lenient_pass_at_k": 0.55,
+          "pass_at_k_curve": {
+            "1": 0.125,
+            "2": 0.20770833333333338,
+            "4": 0.3159203296703297,
+            "8": 0.4322377622377623,
+            "16": 0.55
+          },
+          "mean_unique_boxed": 9.575
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.125,
+          "lenient_acc": 0.125,
+          "boxed_valid_rate": 0.9595588235294118,
+          "mean_gen_tokens": 561.8198529411765,
+          "pass_at_k": 0.125
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.306,
+          "lenient_acc": 0.332,
+          "boxed_valid_rate": 0.958,
+          "mean_gen_tokens": 541.008,
+          "pass_at_k": 0.306
+        }
+      },
+      "train_diagnostics": null
+    },
+    {
+      "arm": "set_kd_suf_bw8_ty005",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Llama-3.1-8B/set_kd_suf_bw8_ty005/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.318,
+          "lenient_acc": 0.318,
+          "boxed_valid_rate": 0.962,
+          "mean_gen_tokens": 415.024,
+          "pass_at_k": 0.318
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.159375,
+          "lenient_acc": 0.159375,
+          "boxed_valid_rate": 0.959375,
+          "mean_gen_tokens": 506.365625,
+          "pass_at_k": 0.475,
+          "lenient_pass_at_k": 0.475,
+          "pass_at_k_curve": {
+            "1": 0.159375,
+            "2": 0.23854166666666665,
+            "4": 0.32754120879120885,
+            "8": 0.4138053613053613,
+            "16": 0.475
+          },
+          "mean_unique_boxed": 8.575
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.1323529411764706,
+          "lenient_acc": 0.1323529411764706,
+          "boxed_valid_rate": 0.9558823529411765,
+          "mean_gen_tokens": 531.2867647058823,
+          "pass_at_k": 0.1323529411764706
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.302,
+          "lenient_acc": 0.368,
+          "boxed_valid_rate": 0.976,
+          "mean_gen_tokens": 415.81,
+          "pass_at_k": 0.302
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "final_loss": 0.0014431476593017578,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "set_kd_suf_bw8_ty005_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Llama-3.1-8B/set_kd_suf_bw8_ty005/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.324,
+          "lenient_acc": 0.326,
+          "boxed_valid_rate": 0.934,
+          "mean_gen_tokens": 422.428,
+          "pass_at_k": 0.324
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.128125,
+          "lenient_acc": 0.128125,
+          "boxed_valid_rate": 0.9296875,
+          "mean_gen_tokens": 510.721875,
+          "pass_at_k": 0.5,
+          "lenient_pass_at_k": 0.5,
+          "pass_at_k_curve": {
+            "1": 0.128125,
+            "2": 0.195,
+            "4": 0.282967032967033,
+            "8": 0.3894599844599845,
+            "16": 0.5
+          },
+          "mean_unique_boxed": 8.6
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.14705882352941177,
+          "lenient_acc": 0.14705882352941177,
+          "boxed_valid_rate": 0.9044117647058824,
+          "mean_gen_tokens": 537.9926470588235,
+          "pass_at_k": 0.14705882352941177
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.29,
+          "lenient_acc": 0.336,
+          "boxed_valid_rate": 0.952,
+          "mean_gen_tokens": 432.136,
+          "pass_at_k": 0.29
+        }
+      },
+      "train_diagnostics": null
+    },
+    {
+      "arm": "base_0shot_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Llama-3.1-8B/base_0shot/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.214,
+          "lenient_acc": 0.218,
+          "boxed_valid_rate": 0.892,
+          "mean_gen_tokens": 743.272,
+          "pass_at_k": 0.214
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.06875,
+          "lenient_acc": 0.06875,
+          "boxed_valid_rate": 0.9296875,
+          "mean_gen_tokens": 885.234375,
+          "pass_at_k": 0.35,
+          "lenient_pass_at_k": 0.35,
+          "pass_at_k_curve": {
+            "1": 0.06875,
+            "2": 0.12375000000000003,
+            "4": 0.20306318681318683,
+            "8": 0.28841491841491845,
+            "16": 0.35
+          },
+          "mean_unique_boxed": 9.925
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.08823529411764706,
+          "lenient_acc": 0.09191176470588236,
+          "boxed_valid_rate": 0.8492647058823529,
+          "mean_gen_tokens": 760.9080882352941,
+          "pass_at_k": 0.08823529411764706
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.29,
+          "lenient_acc": 0.3,
+          "boxed_valid_rate": 0.77,
+          "mean_gen_tokens": 649.232,
+          "pass_at_k": 0.29
+        }
+      },
+      "train_diagnostics": null
+    },
+    {
+      "arm": "dft_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Llama-3.1-8B/dft/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.2,
+          "lenient_acc": 0.202,
+          "boxed_valid_rate": 0.89,
+          "mean_gen_tokens": 568.392,
+          "pass_at_k": 0.2
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.08125,
+          "lenient_acc": 0.0859375,
+          "boxed_valid_rate": 0.7765625,
+          "mean_gen_tokens": 706.7859375,
+          "pass_at_k": 0.275,
+          "lenient_pass_at_k": 0.275,
+          "pass_at_k_curve": {
+            "1": 0.08125,
+            "2": 0.12812500000000002,
+            "4": 0.1812912087912088,
+            "8": 0.2293162393162393,
+            "16": 0.275
+          },
+          "mean_unique_boxed": 6.525
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.11764705882352941,
+          "lenient_acc": 0.1213235294117647,
+          "boxed_valid_rate": 0.8897058823529411,
+          "mean_gen_tokens": 592.9227941176471,
+          "pass_at_k": 0.11764705882352941
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.318,
+          "lenient_acc": 0.324,
+          "boxed_valid_rate": 0.944,
+          "mean_gen_tokens": 524.162,
+          "pass_at_k": 0.318
+        }
+      },
+      "train_diagnostics": null
+    },
+    {
+      "arm": "sft_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Llama-3.1-8B/sft/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.32,
+          "lenient_acc": 0.32,
+          "boxed_valid_rate": 0.992,
+          "mean_gen_tokens": 241.142,
+          "pass_at_k": 0.32
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.096875,
+          "lenient_acc": 0.096875,
+          "boxed_valid_rate": 0.98125,
+          "mean_gen_tokens": 331.4453125,
+          "pass_at_k": 0.475,
+          "lenient_pass_at_k": 0.475,
+          "pass_at_k_curve": {
+            "1": 0.096875,
+            "2": 0.16124999999999998,
+            "4": 0.24611263736263736,
+            "8": 0.34777777777777774,
+            "16": 0.475
+          },
+          "mean_unique_boxed": 9.625
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.125,
+          "lenient_acc": 0.125,
+          "boxed_valid_rate": 0.9779411764705882,
+          "mean_gen_tokens": 335.60661764705884,
+          "pass_at_k": 0.125
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.32,
+          "lenient_acc": 0.326,
+          "boxed_valid_rate": 0.974,
+          "mean_gen_tokens": 276.06,
+          "pass_at_k": 0.32
+        }
+      },
+      "train_diagnostics": null
+    }
+  ]
+}

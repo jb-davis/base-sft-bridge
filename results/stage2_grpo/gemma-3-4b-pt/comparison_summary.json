@@ -1,0 +1,662 @@
+{
+  "output_root": "outputs/grpo_runs/gemma-3-4b-pt",
+  "eval_dir": "outputs/grpo_runs/gemma-3-4b-pt/eval",
+  "benchmarks": [
+    "math500",
+    "amc23",
+    "minervamath",
+    "mmlu_pro"
+  ],
+  "arms": [
+    {
+      "arm": "base_0shot",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/gemma-3-4b-pt/base_0shot/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.272,
+          "lenient_acc": 0.272,
+          "boxed_valid_rate": 0.91,
+          "mean_gen_tokens": 1024.0,
+          "pass_at_k": 0.272
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.0859375,
+          "lenient_acc": 0.0859375,
+          "boxed_valid_rate": 0.878125,
+          "mean_gen_tokens": 1024.0,
+          "pass_at_k": 0.4,
+          "lenient_pass_at_k": 0.4,
+          "pass_at_k_curve": {
+            "1": 0.0859375,
+            "2": 0.14291666666666666,
+            "4": 0.21708791208791206,
+            "8": 0.30607226107226104,
+            "16": 0.4
+          },
+          "mean_unique_boxed": 8.725
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.1213235294117647,
+          "lenient_acc": 0.125,
+          "boxed_valid_rate": 0.8897058823529411,
+          "mean_gen_tokens": 1017.4742647058823,
+          "pass_at_k": 0.1213235294117647
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.268,
+          "lenient_acc": 0.276,
+          "boxed_valid_rate": 0.89,
+          "mean_gen_tokens": 1018.514,
+          "pass_at_k": 0.268
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "final_loss": -0.0006422996520996094,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "sft",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/gemma-3-4b-pt/sft/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.31,
+          "lenient_acc": 0.31,
+          "boxed_valid_rate": 0.992,
+          "mean_gen_tokens": 242.858,
+          "pass_at_k": 0.31
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.11875,
+          "lenient_acc": 0.11875,
+          "boxed_valid_rate": 0.9875,
+          "mean_gen_tokens": 301.234375,
+          "pass_at_k": 0.475,
+          "lenient_pass_at_k": 0.475,
+          "pass_at_k_curve": {
+            "1": 0.11875,
+            "2": 0.18916666666666665,
+            "4": 0.27233516483516484,
+            "8": 0.36703185703185703,
+            "16": 0.475
+          },
+          "mean_unique_boxed": 8.675
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.08088235294117647,
+          "lenient_acc": 0.08088235294117647,
+          "boxed_valid_rate": 0.9779411764705882,
+          "mean_gen_tokens": 368.9375,
+          "pass_at_k": 0.08088235294117647
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.324,
+          "lenient_acc": 0.33,
+          "boxed_valid_rate": 0.99,
+          "mean_gen_tokens": 244.974,
+          "pass_at_k": 0.324
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "final_loss": -0.0004565715789794922,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "dft",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/gemma-3-4b-pt/dft/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.256,
+          "lenient_acc": 0.258,
+          "boxed_valid_rate": 0.936,
+          "mean_gen_tokens": 342.56,
+          "pass_at_k": 0.256
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.1,
+          "lenient_acc": 0.1015625,
+          "boxed_valid_rate": 0.8859375,
+          "mean_gen_tokens": 439.125,
+          "pass_at_k": 0.35,
+          "lenient_pass_at_k": 0.35,
+          "pass_at_k_curve": {
+            "1": 0.1,
+            "2": 0.15125000000000002,
+            "4": 0.211978021978022,
+            "8": 0.28499805749805746,
+            "16": 0.35
+          },
+          "mean_unique_boxed": 5.9
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.07352941176470588,
+          "lenient_acc": 0.07352941176470588,
+          "boxed_valid_rate": 0.9080882352941176,
+          "mean_gen_tokens": 487.6360294117647,
+          "pass_at_k": 0.07352941176470588
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.254,
+          "lenient_acc": 0.268,
+          "boxed_valid_rate": 0.932,
+          "mean_gen_tokens": 353.894,
+          "pass_at_k": 0.254
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "final_loss": 0.0004534721374511719,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "set_nll_suf_g025_ty005",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/gemma-3-4b-pt/set_nll_suf_g025_ty005/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.316,
+          "lenient_acc": 0.318,
+          "boxed_valid_rate": 0.968,
+          "mean_gen_tokens": 310.526,
+          "pass_at_k": 0.316
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.125,
+          "lenient_acc": 0.125,
+          "boxed_valid_rate": 0.9703125,
+          "mean_gen_tokens": 365.9890625,
+          "pass_at_k": 0.55,
+          "lenient_pass_at_k": 0.55,
+          "pass_at_k_curve": {
+            "1": 0.125,
+            "2": 0.19916666666666666,
+            "4": 0.2885302197802198,
+            "8": 0.39882478632478635,
+            "16": 0.55
+          },
+          "mean_unique_boxed": 9.85
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.11397058823529412,
+          "lenient_acc": 0.11397058823529412,
+          "boxed_valid_rate": 0.9154411764705882,
+          "mean_gen_tokens": 414.25367647058823,
+          "pass_at_k": 0.11397058823529412
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.336,
+          "lenient_acc": 0.35,
+          "boxed_valid_rate": 0.96,
+          "mean_gen_tokens": 302.074,
+          "pass_at_k": 0.336
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "final_loss": -0.001561880111694336,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "set_nll_suf_g025_ty005_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/gemma-3-4b-pt/set_nll_suf_g025_ty005/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.316,
+          "lenient_acc": 0.318,
+          "boxed_valid_rate": 0.948,
+          "mean_gen_tokens": 327.596,
+          "pass_at_k": 0.316
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.1234375,
+          "lenient_acc": 0.1265625,
+          "boxed_valid_rate": 0.9609375,
+          "mean_gen_tokens": 373.74375,
+          "pass_at_k": 0.5,
+          "lenient_pass_at_k": 0.5,
+          "pass_at_k_curve": {
+            "1": 0.1234375,
+            "2": 0.195625,
+            "4": 0.28057692307692306,
+            "8": 0.37854118104118106,
+            "16": 0.5
+          },
+          "mean_unique_boxed": 9.65
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.08455882352941177,
+          "lenient_acc": 0.08455882352941177,
+          "boxed_valid_rate": 0.9227941176470589,
+          "mean_gen_tokens": 432.2977941176471,
+          "pass_at_k": 0.08455882352941177
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.314,
+          "lenient_acc": 0.34,
+          "boxed_valid_rate": 0.95,
+          "mean_gen_tokens": 310.344,
+          "pass_at_k": 0.314
+        }
+      },
+      "train_diagnostics": null
+    },
+    {
+      "arm": "set_kd_suf_bw8_ty005",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/gemma-3-4b-pt/set_kd_suf_bw8_ty005/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.334,
+          "lenient_acc": 0.334,
+          "boxed_valid_rate": 0.914,
+          "mean_gen_tokens": 383.462,
+          "pass_at_k": 0.334
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.1203125,
+          "lenient_acc": 0.1203125,
+          "boxed_valid_rate": 0.896875,
+          "mean_gen_tokens": 494.7421875,
+          "pass_at_k": 0.475,
+          "lenient_pass_at_k": 0.475,
+          "pass_at_k_curve": {
+            "1": 0.1203125,
+            "2": 0.18854166666666666,
+            "4": 0.26938186813186815,
+            "8": 0.3628826728826729,
+            "16": 0.475
+          },
+          "mean_unique_boxed": 7.75
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.09191176470588236,
+          "lenient_acc": 0.09558823529411764,
+          "boxed_valid_rate": 0.8860294117647058,
+          "mean_gen_tokens": 483.94117647058823,
+          "pass_at_k": 0.09191176470588236
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.314,
+          "lenient_acc": 0.334,
+          "boxed_valid_rate": 0.942,
+          "mean_gen_tokens": 402.114,
+          "pass_at_k": 0.314
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "final_loss": -0.003379344940185547,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "set_kd_suf_bw8_ty005_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/gemma-3-4b-pt/set_kd_suf_bw8_ty005/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.33,
+          "lenient_acc": 0.33,
+          "boxed_valid_rate": 0.912,
+          "mean_gen_tokens": 411.448,
+          "pass_at_k": 0.33
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.1359375,
+          "lenient_acc": 0.1359375,
+          "boxed_valid_rate": 0.8609375,
+          "mean_gen_tokens": 542.2109375,
+          "pass_at_k": 0.5,
+          "lenient_pass_at_k": 0.5,
+          "pass_at_k_curve": {
+            "1": 0.1359375,
+            "2": 0.21187500000000004,
+            "4": 0.29956043956043954,
+            "8": 0.3944269619269619,
+            "16": 0.5
+          },
+          "mean_unique_boxed": 7.8
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.13602941176470587,
+          "lenient_acc": 0.13602941176470587,
+          "boxed_valid_rate": 0.8602941176470589,
+          "mean_gen_tokens": 525.4485294117648,
+          "pass_at_k": 0.13602941176470587
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.316,
+          "lenient_acc": 0.338,
+          "boxed_valid_rate": 0.938,
+          "mean_gen_tokens": 450.472,
+          "pass_at_k": 0.316
+        }
+      },
+      "train_diagnostics": null
+    },
+    {
+      "arm": "base_0shot_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/gemma-3-4b-pt/base_0shot/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.262,
+          "lenient_acc": 0.262,
+          "boxed_valid_rate": 0.868,
+          "mean_gen_tokens": 1024.0,
+          "pass_at_k": 0.262
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.065625,
+          "lenient_acc": 0.06875,
+          "boxed_valid_rate": 0.8703125,
+          "mean_gen_tokens": 1024.0,
+          "pass_at_k": 0.4,
+          "lenient_pass_at_k": 0.425,
+          "pass_at_k_curve": {
+            "1": 0.065625,
+            "2": 0.11750000000000002,
+            "4": 0.1932692307692308,
+            "8": 0.28745920745920744,
+            "16": 0.4
+          },
+          "mean_unique_boxed": 9.75
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.09191176470588236,
+          "lenient_acc": 0.09191176470588236,
+          "boxed_valid_rate": 0.8602941176470589,
+          "mean_gen_tokens": 1024.0,
+          "pass_at_k": 0.09191176470588236
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.266,
+          "lenient_acc": 0.28,
+          "boxed_valid_rate": 0.816,
+          "mean_gen_tokens": 1021.074,
+          "pass_at_k": 0.266
+        }
+      },
+      "train_diagnostics": null
+    },
+    {
+      "arm": "dft_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/gemma-3-4b-pt/dft/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.25,
+          "lenient_acc": 0.25,
+          "boxed_valid_rate": 0.92,
+          "mean_gen_tokens": 339.328,
+          "pass_at_k": 0.25
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.10625,
+          "lenient_acc": 0.109375,
+          "boxed_valid_rate": 0.871875,
+          "mean_gen_tokens": 441.51875,
+          "pass_at_k": 0.225,
+          "lenient_pass_at_k": 0.225,
+          "pass_at_k_curve": {
+            "1": 0.10625,
+            "2": 0.13708333333333336,
+            "4": 0.16652472527472528,
+            "8": 0.19382672882672883,
+            "16": 0.225
+          },
+          "mean_unique_boxed": 5.425
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.09558823529411764,
+          "lenient_acc": 0.09926470588235294,
+          "boxed_valid_rate": 0.8676470588235294,
+          "mean_gen_tokens": 489.6397058823529,
+          "pass_at_k": 0.09558823529411764
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.272,
+          "lenient_acc": 0.292,
+          "boxed_valid_rate": 0.912,
+          "mean_gen_tokens": 348.496,
+          "pass_at_k": 0.272
+        }
+      },
+      "train_diagnostics": null
+    },
+    {
+      "arm": "sft_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/gemma-3-4b-pt/sft/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.324,
+          "lenient_acc": 0.324,
+          "boxed_valid_rate": 0.964,
+          "mean_gen_tokens": 308.924,
+          "pass_at_k": 0.324
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.140625,
+          "lenient_acc": 0.140625,
+          "boxed_valid_rate": 0.96875,
+          "mean_gen_tokens": 379.2875,
+          "pass_at_k": 0.625,
+          "lenient_pass_at_k": 0.625,
+          "pass_at_k_curve": {
+            "1": 0.140625,
+            "2": 0.22312500000000002,
+            "4": 0.32593406593406593,
+            "8": 0.46025641025641023,
+            "16": 0.625
+          },
+          "mean_unique_boxed": 9.325
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.10294117647058823,
+          "lenient_acc": 0.10294117647058823,
+          "boxed_valid_rate": 0.9485294117647058,
+          "mean_gen_tokens": 433.2389705882353,
+          "pass_at_k": 0.10294117647058823
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.276,
+          "lenient_acc": 0.286,
+          "boxed_valid_rate": 0.978,
+          "mean_gen_tokens": 315.348,
+          "pass_at_k": 0.276
+        }
+      },
+      "train_diagnostics": null
+    }
+  ]
+}
