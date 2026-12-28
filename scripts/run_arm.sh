@@ -10,7 +10,7 @@ set -euo pipefail
 #
 # Supported <ARM> values:
 #   base_0shot | base_4shot
-#   sft | dft | dft_bridge
+#   sft | dft | dft_bridge | prift_prob | prift_mass
 #   set_nll_fs_blind | set_nll_fs_priv | set_nll_fs_overlap
 #   set_kd_fs_blind | set_kd_fs_overlap
 #   norm_sft_fs_blind | norm_sft_fs_priv | norm_sft_fs_overlap
@@ -30,7 +30,7 @@ MODEL="${1:-${MODEL:-Qwen/Qwen3-4B-Base}}"
 ARM="${2:-${ARM:-}}"
 if [[ -z "${ARM}" ]]; then
     echo "Usage: bash scripts/run_arm.sh <MODEL> <ARM>" >&2
-    echo "Arms: base_0shot, base_4shot, sft, dft, dft_bridge, set_nll_fs_{blind,priv,overlap}, set_kd_fs_{blind,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
+    echo "Arms: base_0shot, base_4shot, sft, dft, dft_bridge, prift_prob, prift_mass, set_nll_fs_{blind,priv,overlap}, set_kd_fs_{blind,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
     exit 2
 fi
 
@@ -41,7 +41,6 @@ MAX_TRAIN_SAMPLES="${MAX_TRAIN_SAMPLES:-100000}"
 SEED="${SEED:-42}"
 
 OUTPUT_ROOT="${OUTPUT_ROOT:-outputs/set_nll_runs/${MODEL_BASENAME}}"
-CACHE_PATH="${CACHE_PATH:-data_cache/sets_${MODEL_BASENAME}_n${MAX_TRAIN_SAMPLES}.pt}"
 EVAL_DIR="${EVAL_DIR:-${OUTPUT_ROOT}/eval}"
 
 LR="${LR:-2e-5}"
@@ -54,6 +53,7 @@ TAU_REL="${TAU_REL:-0.25}"
 K_MAX="${K_MAX:-8}"
 TAU_Y="${TAU_Y:-0.0}"
 ALPHA_Y="${ALPHA_Y:-0.0}"
+PRIFT_TAU="${PRIFT_TAU:-0.5}"
 
 BENCHMARKS="${BENCHMARKS:-math500,amc23,minervamath,mmlu_pro}"
 USE_VLLM="${USE_VLLM:-1}"
@@ -87,7 +87,7 @@ case "${ARM}" in
         IS_BASE=1
         FEW_SHOT=1
         ;;
-    sft|dft|dft_bridge)
+    sft|dft|dft_bridge|prift_prob|prift_mass)
         MODE="${ARM}"
         ;;
     set_nll_fs_blind|set_nll_fs_priv|set_nll_fs_overlap)
@@ -104,10 +104,18 @@ case "${ARM}" in
         ;;
     *)
         echo "[error] Unknown arm '${ARM}'." >&2
-        echo "Supported arms: base_0shot, base_4shot, sft, dft, dft_bridge, set_nll_fs_{blind,priv,overlap}, set_kd_fs_{blind,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
+        echo "Supported arms: base_0shot, base_4shot, sft, dft, dft_bridge, prift_prob, prift_mass, set_nll_fs_{blind,priv,overlap}, set_kd_fs_{blind,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
         exit 2
         ;;
 esac
+
+if [[ -z "${CACHE_PATH:-}" ]]; then
+    if [[ "${MODE}" == "prift_prob" || "${MODE}" == "prift_mass" ]]; then
+        CACHE_PATH="data_cache/prift_${MODEL_BASENAME}_n${MAX_TRAIN_SAMPLES}.pt"
+    else
+        CACHE_PATH="data_cache/sets_${MODEL_BASENAME}_n${MAX_TRAIN_SAMPLES}.pt"
+    fi
+fi
 
 can_resume() {
     [[ "${RESUME}" == "1" && "${FORCE_RERUN}" != "1" ]]
@@ -127,7 +135,7 @@ is_train_done() {
     "${PYTHON_BIN}" - \
         "${arm_dir}/train_config.json" \
         "${MODE}" "${SET_SOURCE}" "${TAU_ABS}" "${TAU_REL}" "${K_MAX}" "${TAU_Y}" "${ALPHA_Y}" \
-        "${LR}" "${EPOCHS}" "${GLOBAL_BATCH_SIZE}" "${SEED}" "${MODEL}" <<'PY' || rc=$?
+        "${PRIFT_TAU}" "${LR}" "${EPOCHS}" "${GLOBAL_BATCH_SIZE}" "${SEED}" "${MODEL}" <<'PY' || rc=$?
 import json
 import math
 import sys
@@ -141,12 +149,13 @@ import sys
     req_kmax,
     req_ty,
     req_ay,
+    req_ptau,
     req_lr,
     req_epochs,
     req_gbs,
     req_seed,
     req_model,
-) = sys.argv[1:14]
+) = sys.argv[1:15]
 try:
     with open(cfg_path, "r", encoding="utf-8") as fh:
         cfg = json.load(fh)
@@ -164,6 +173,10 @@ try:
         sys.exit(2)
     if "seed" in cfg and int(cfg["seed"]) != int(req_seed):
         sys.exit(2)
+    if req_mode == "prift_mass":
+        saved_ptau = float(cfg.get("prift_tau", 0.5))
+        if not math.isclose(saved_ptau, float(req_ptau), rel_tol=1e-6, abs_tol=1e-6):
+            sys.exit(2)
     if req_mode in ("set_nll", "set_kd", "norm_sft"):
         if str(cfg.get("set_source", "")) != req_src:
             sys.exit(2)
@@ -248,7 +261,11 @@ if [[ "${IS_BASE}" == "0" ]]; then
     else
         if [[ ! -f "${CACHE_PATH}" ]]; then
             echo "[error] Cache file not found at ${CACHE_PATH}." >&2
-            echo "Run 'bash scripts/run_cache.sh ${MODEL}' first (or set CACHE_PATH=...)." >&2
+            if [[ "${MODE}" == "prift_prob" || "${MODE}" == "prift_mass" ]]; then
+                echo "Run 'python3 -m scripts.cache_prift --cache_path data_cache/sets_${MODEL_BASENAME}_n${MAX_TRAIN_SAMPLES}.pt' first (or set CACHE_PATH=...)." >&2
+            else
+                echo "Run 'bash scripts/run_cache.sh ${MODEL}' first (or set CACHE_PATH=...)." >&2
+            fi
             exit 1
         fi
         echo "--- Training ${RUN_NAME} (mode=${MODE}${SET_SOURCE:+, set_source=${SET_SOURCE}}) ---"
@@ -264,6 +281,11 @@ if [[ "${IS_BASE}" == "0" ]]; then
             --epochs "${EPOCHS}"
             --seed "${SEED}"
         )
+        if [[ "${MODE}" == "prift_prob" || "${MODE}" == "prift_mass" ]]; then
+            train_cmd+=(
+                --prift_tau "${PRIFT_TAU}"
+            )
+        fi
         if [[ "${MODE}" == "set_nll" || "${MODE}" == "set_kd" || "${MODE}" == "norm_sft" ]]; then
             train_cmd+=(
                 --set_source "${SET_SOURCE}"

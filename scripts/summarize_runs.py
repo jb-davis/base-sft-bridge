@@ -31,28 +31,32 @@ _ARM_PRIORITY: dict[str, int] = {
     "sft": 2,
     "dft": 3,
     "dft_bridge": 4,
-    "set_nll_fs_blind": 5,
-    "set_nll_fs_priv": 6,
-    "set_nll_fs_overlap": 7,
-    "set_kd_fs_blind": 9,
-    "set_kd_fs_priv": 10,
-    "set_kd_fs_overlap": 11,
-    "norm_sft_fs_blind": 13,
-    "norm_sft_fs_priv": 14,
-    "norm_sft_fs_overlap": 15,
+    "prift_prob": 5,
+    "prift_mass": 6,
+    "set_nll_fs_blind": 8,
+    "set_nll_fs_priv": 9,
+    "set_nll_fs_overlap": 10,
+    "set_kd_fs_blind": 12,
+    "set_kd_fs_priv": 13,
+    "set_kd_fs_overlap": 14,
+    "norm_sft_fs_blind": 16,
+    "norm_sft_fs_priv": 17,
+    "norm_sft_fs_overlap": 18,
 }
 
 
 def _arm_sort_key(arm_name: str) -> tuple[int, str]:
     if arm_name in _ARM_PRIORITY:
         return (_ARM_PRIORITY[arm_name], arm_name)
+    if arm_name.startswith("prift_prob") or arm_name.startswith("prift_mass"):
+        return (7, arm_name)
     if arm_name.startswith("set_nll"):
-        return (8, arm_name)
+        return (11, arm_name)
     if arm_name.startswith("set_kd"):
-        return (12, arm_name)
+        return (15, arm_name)
     if arm_name.startswith("norm_sft"):
-        return (16, arm_name)
-    return (17, arm_name)
+        return (19, arm_name)
+    return (20, arm_name)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:

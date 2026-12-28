@@ -32,7 +32,16 @@ from src.losses import (
 )
 from src.sets import materialize_token_sets_with_stats
 
-ALL_TRAIN_MODES: tuple[str, ...] = ("sft", "dft", "dft_bridge", "set_nll", "set_kd", "norm_sft")
+ALL_TRAIN_MODES: tuple[str, ...] = (
+    "sft",
+    "dft",
+    "dft_bridge",
+    "prift_prob",
+    "prift_mass",
+    "set_nll",
+    "set_kd",
+    "norm_sft",
+)
 assert set(ALL_TRAIN_MODES) == (VALID_LOSS_MODES | VALID_SET_LOSS_MODES)
 SET_SOURCES: tuple[str, ...] = ("fs_blind", "fs_priv", "fs_overlap")
 
@@ -443,9 +452,10 @@ def prepare_training_records(
         }
         return prepared_set, set_diagnostics
 
-    # Weighted SFT / DFT / DFT-Bridge modes
+    # Weighted SFT / DFT / DFT-Bridge / PriFT modes
     all_have_q0 = bool(records) and all(rec.get("q0_probs") is not None for rec in records)
-    prepared_weighted: list[dict[str, torch.Tensor]] = []
+    prift_key = mode if mode in {"prift_prob", "prift_mass"} else None
+    prepared_weighted: list[dict[str, Any]] = []
     for idx, rec in enumerate(records):
         p_ids, t_ids = _validate_base_record_tensors(rec, idx)
         q0 = rec.get("q0_probs")
@@ -454,10 +464,33 @@ def prepare_training_records(
                 f"Mode 'dft_bridge' requires 'q0_probs' on every cached record, "
                 f"but record {idx} is missing 'q0_probs'."
             )
-        item: dict[str, torch.Tensor] = {
+        item: dict[str, Any] = {
             "prompt_zs_ids": p_ids,
             "target_ids": t_ids,
         }
+        if prift_key is not None:
+            pr_raw = rec.get(prift_key)
+            if (
+                not isinstance(pr_raw, torch.Tensor)
+                or not pr_raw.is_floating_point()
+                or pr_raw.ndim != 1
+                or pr_raw.numel() != t_ids.numel()
+            ):
+                raise ValueError(
+                    f"Mode {mode!r} requires 1D floating-point {prift_key!r} matching "
+                    f"target_ids length {t_ids.numel()} on record {idx}, "
+                    f"got {type(pr_raw).__name__} with shape {getattr(pr_raw, 'shape', None)} "
+                    f"(build it first with scripts/cache_prift.py)."
+                )
+            pr_f32 = pr_raw.to(dtype=torch.float32)
+            if not bool(torch.isfinite(pr_f32).all().item()):
+                raise ValueError(f"Record {idx} contains non-finite values in {prift_key!r}.")
+            if bool(((pr_f32 < 0.0) | (pr_f32 > 1.0)).any().item()):
+                raise ValueError(
+                    f"Record {idx} contains out-of-range values in {prift_key!r} (expected [0.0, 1.0])."
+                )
+            item["prift_scores"] = pr_f32
+            item["prift_mode"] = mode
         if all_have_q0 and q0 is not None:
             if not isinstance(q0, torch.Tensor) or q0.ndim != 1 or q0.numel() != t_ids.numel():
                 raise ValueError(
@@ -487,11 +520,16 @@ def collate_cached_batch(
         raise ValueError("collate_cached_batch requires at least one record.")
 
     q0_flags = [rec.get("q0_probs") is not None for rec in records]
+    prift_flags = [rec.get("prift_scores") is not None for rec in records]
     set_flags = [rec.get("target_s_ids") is not None for rec in records]
     weight_flags = [rec.get("target_s_weights") is not None for rec in records]
     if any(q0_flags) and not all(q0_flags):
         raise ValueError(
             "Mixed batch schema: some records include 'q0_probs' while others omit it."
+        )
+    if any(prift_flags) and not all(prift_flags):
+        raise ValueError(
+            "Mixed batch schema: some records include 'prift_scores' while others omit it."
         )
     if any(set_flags) and not all(set_flags):
         raise ValueError(
@@ -502,6 +540,7 @@ def collate_cached_batch(
             "Mixed batch schema: some records include 'target_s_weights' while others omit it."
         )
     has_q0 = all(q0_flags)
+    has_prift = all(prift_flags)
     has_sets = all(set_flags)
     has_weights = all(weight_flags)
     if has_weights and not has_sets:
@@ -513,6 +552,7 @@ def collate_cached_batch(
         tuple[
             torch.Tensor,
             torch.Tensor,
+            torch.Tensor | None,
             torch.Tensor | None,
             torch.Tensor | None,
             torch.Tensor | None,
@@ -536,6 +576,21 @@ def collate_cached_batch(
             if q0_target.ndim != 1 or q0_target.numel() != t_len:
                 raise ValueError(
                     f"Mismatched target_ids ({t_len}) and q0_probs shape {tuple(q0_target.shape)}."
+                )
+
+        prift_target: torch.Tensor | None = None
+        if has_prift:
+            pr_rec = rec["prift_scores"]
+            if not isinstance(pr_rec, torch.Tensor) or not pr_rec.is_floating_point():
+                raise ValueError(
+                    f"Expected floating-point 'prift_scores' on record {idx}, "
+                    f"got {type(pr_rec).__name__} ({getattr(pr_rec, 'dtype', None)})."
+                )
+            prift_target = pr_rec.to(dtype=torch.float32)
+            if prift_target.ndim != 1 or prift_target.numel() != t_len:
+                raise ValueError(
+                    f"Mismatched target_ids ({t_len}) and prift_scores shape "
+                    f"{tuple(prift_target.shape)}."
                 )
 
         target_s_ids: torch.Tensor | None = None
@@ -570,7 +625,16 @@ def collate_cached_batch(
 
         seq_len = p_len + t_len
         parsed.append(
-            (prompt_ids, target_ids, q0_target, target_s_ids, target_s_weights, p_len, seq_len)
+            (
+                prompt_ids,
+                target_ids,
+                q0_target,
+                prift_target,
+                target_s_ids,
+                target_s_weights,
+                p_len,
+                seq_len,
+            )
         )
         if seq_len > max_len:
             max_len = seq_len
@@ -579,6 +643,7 @@ def collate_cached_batch(
     batch_attention_mask = torch.zeros((batch_size, max_len), dtype=torch.long)
     batch_labels = torch.full((batch_size, max_len), -100, dtype=torch.long)
     batch_q0 = torch.zeros((batch_size, max_len), dtype=torch.float32) if has_q0 else None
+    batch_prift = torch.zeros((batch_size, max_len), dtype=torch.float32) if has_prift else None
     batch_s_ids = (
         torch.full((batch_size, max_len, k_max), -1, dtype=torch.int32)
         if (has_sets and k_max is not None)
@@ -590,13 +655,15 @@ def collate_cached_batch(
         else None
     )
 
-    for b, (p_ids, t_ids, q0_t, t_s_ids, t_s_weights, p_len, seq_len) in enumerate(parsed):
+    for b, (p_ids, t_ids, q0_t, pr_t, t_s_ids, t_s_weights, p_len, seq_len) in enumerate(parsed):
         batch_input_ids[b, :p_len] = p_ids
         batch_input_ids[b, p_len:seq_len] = t_ids
         batch_attention_mask[b, :seq_len] = 1
         batch_labels[b, p_len:seq_len] = t_ids
         if batch_q0 is not None and q0_t is not None:
             batch_q0[b, p_len:seq_len] = q0_t
+        if batch_prift is not None and pr_t is not None:
+            batch_prift[b, p_len:seq_len] = pr_t
         if batch_s_ids is not None and t_s_ids is not None:
             batch_s_ids[b, p_len:seq_len, :] = t_s_ids
         if batch_s_weights is not None and t_s_weights is not None:
@@ -608,6 +675,8 @@ def collate_cached_batch(
         "labels": batch_labels,
         "q0_probs": batch_q0,
     }
+    if batch_prift is not None:
+        out["prift_scores"] = batch_prift
     if batch_s_ids is not None:
         out["s_ids"] = batch_s_ids
     if batch_s_weights is not None:
@@ -676,12 +745,19 @@ def train_loop(
     k_max: int = 8,
     tau_y: float = 0.0,
     alpha_y: float = 0.0,
+    prift_tau: float = 0.5,
     precomputed_set_diagnostics: Mapping[str, Any] | None = None,
     _precomputed_set_diagnostics: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run deterministic full-parameter training over cached records."""
     if mode not in ALL_TRAIN_MODES:
         raise ValueError(f"Unsupported mode {mode!r}; choose from {list(ALL_TRAIN_MODES)}.")
+    if (
+        isinstance(prift_tau, bool)
+        or not math.isfinite(float(prift_tau))
+        or not (0.0 <= float(prift_tau) <= 1.0)
+    ):
+        raise ValueError(f"prift_tau must be a finite float in [0.0, 1.0], got {prift_tau!r}.")
     if micro_batch_size < 1 or global_batch_size < 1:
         raise ValueError(
             f"micro_batch_size ({micro_batch_size}) and global_batch_size "
@@ -718,17 +794,70 @@ def train_loop(
             loop_singleton_ids = sorted(
                 {int(x) for x in cand_ids if x is not None and int(x) >= 0}
             )
-        prepared_records, set_diagnostics = prepare_training_records(
-            records,
-            mode=mode,
-            set_source=set_source,
-            tau_abs=tau_abs,
-            tau_rel=tau_rel,
-            k_max=k_max,
-            tau_y=tau_y,
-            alpha_y=alpha_y,
-            force_singleton_ids=loop_singleton_ids,
-        )
+        # If records already contain pre-prepared 'prift_scores', verify mode & tensor invariants.
+        has_any_prift_scores = any(r.get("prift_scores") is not None for r in records)
+        if mode in {"prift_prob", "prift_mass"} and has_any_prift_scores:
+            if not all(r.get("prift_scores") is not None for r in records):
+                raise ValueError(
+                    "Mixed PriFT record schema: some records include 'prift_scores' while others omit it."
+                )
+            all_have_q0_pre = all(r.get("q0_probs") is not None for r in records)
+            validated_pre: list[dict[str, Any]] = []
+            for idx, r in enumerate(records):
+                rec_mode = r.get("prift_mode")
+                if rec_mode is not None and rec_mode != mode:
+                    raise ValueError(
+                        f"Record {idx} was prepared for mode={rec_mode!r}, cannot pass to mode={mode!r}."
+                    )
+                p_ids, t_ids = _validate_base_record_tensors(r, idx)
+                pr_raw = r["prift_scores"]
+                if (
+                    not isinstance(pr_raw, torch.Tensor)
+                    or not pr_raw.is_floating_point()
+                    or pr_raw.ndim != 1
+                    or pr_raw.numel() != t_ids.numel()
+                ):
+                    raise ValueError(
+                        f"Pre-prepared record {idx} requires 1D floating-point 'prift_scores' matching "
+                        f"target_ids length {t_ids.numel()}, got {type(pr_raw).__name__} "
+                        f"({getattr(pr_raw, 'dtype', None)}, shape={getattr(pr_raw, 'shape', None)})."
+                    )
+                pr_f32 = pr_raw.to(dtype=torch.float32)
+                if not bool(torch.isfinite(pr_f32).all().item()):
+                    raise ValueError(f"Pre-prepared record {idx} contains non-finite 'prift_scores'.")
+                if bool(((pr_f32 < 0.0) | (pr_f32 > 1.0)).any().item()):
+                    raise ValueError(
+                        f"Pre-prepared record {idx} contains out-of-range 'prift_scores' (expected [0.0, 1.0])."
+                    )
+                out_item: dict[str, Any] = {
+                    "prompt_zs_ids": p_ids,
+                    "target_ids": t_ids,
+                    "prift_scores": pr_f32,
+                    "prift_mode": mode,
+                }
+                if all_have_q0_pre:
+                    q0 = r["q0_probs"]
+                    if not isinstance(q0, torch.Tensor) or q0.ndim != 1 or q0.numel() != t_ids.numel():
+                        raise ValueError(
+                            f"Pre-prepared record {idx} q0_probs shape {getattr(q0, 'shape', None)} "
+                            f"does not match target_ids length {t_ids.numel()}."
+                        )
+                    out_item["q0_probs"] = q0
+                validated_pre.append(out_item)
+            prepared_records = validated_pre
+            set_diagnostics = None
+        else:
+            prepared_records, set_diagnostics = prepare_training_records(
+                records,
+                mode=mode,
+                set_source=set_source,
+                tau_abs=tau_abs,
+                tau_rel=tau_rel,
+                k_max=k_max,
+                tau_y=tau_y,
+                alpha_y=alpha_y,
+                force_singleton_ids=loop_singleton_ids,
+            )
 
     if set_diagnostics is not None:
         print(
@@ -885,13 +1014,21 @@ def train_loop(
                         if q0_tensor is not None
                         else None
                     )
+                    prift_tensor = mb.get("prift_scores")
+                    prift_scores = (
+                        prift_tensor.to(device, non_blocking=True)
+                        if prift_tensor is not None
+                        else None
+                    )
                     mb_loss, mb_metrics = compute_weighted_sft_loss(
                         logits=outputs.logits,
                         labels=labels,
                         q0_probs=q0_probs,
                         mode=mode,
+                        prift_scores=prift_scores,
+                        prift_tau=prift_tau,
                     )
-                    del q0_probs
+                    del q0_probs, prift_scores
 
                 token_weight = float(mb_tokens) / float(step_total_tokens)
                 agg_loss_t = agg_loss_t + mb_loss.detach().float() * token_weight
@@ -1023,7 +1160,7 @@ def _copy_multimodal_processor_files(model_id: str, final_dir: Path) -> None:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Full-parameter bfloat16 trainer for SFT, DFT, DFT-Bridge, Set-NLL, Set-KD, and Norm-SFT."
+            "Full-parameter bfloat16 trainer for SFT, DFT, DFT-Bridge, PriFT, Set-NLL, Set-KD, and Norm-SFT."
         )
     )
     parser.add_argument("--model_id", type=str, default="Qwen/Qwen3-1.7B-Base")
@@ -1036,6 +1173,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--k_max", type=int, default=8)
     parser.add_argument("--tau_y", type=float, default=0.0)
     parser.add_argument("--alpha_y", type=float, default=0.0)
+    parser.add_argument("--prift_tau", type=float, default=0.5)
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--weight_decay", type=float, default=0.01)
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
@@ -1067,6 +1205,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    if (
+        isinstance(args.prift_tau, bool)
+        or not math.isfinite(float(args.prift_tau))
+        or not (0.0 <= float(args.prift_tau) <= 1.0)
+    ):
+        raise ValueError(f"--prift_tau must be a finite float in [0.0, 1.0], got {args.prift_tau!r}.")
     device = torch.device(args.device)
     dtype = resolve_dtype(args.dtype, device)
 
@@ -1155,6 +1299,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         k_max=args.k_max,
         tau_y=args.tau_y,
         alpha_y=args.alpha_y,
+        prift_tau=args.prift_tau,
         precomputed_set_diagnostics=set_diagnostics,
     )
 

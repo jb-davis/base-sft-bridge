@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
 from src.sets import materialize_token_sets
 
-VALID_LOSS_MODES = frozenset({"sft", "dft", "dft_bridge"})
+VALID_LOSS_MODES = frozenset({"sft", "dft", "dft_bridge", "prift_prob", "prift_mass"})
 VALID_SET_LOSS_MODES = frozenset({"set_nll", "norm_sft", "set_kd"})
 
 
@@ -16,16 +18,22 @@ def compute_weighted_sft_loss(
     labels: torch.Tensor,
     q0_probs: torch.Tensor | None,
     mode: str,
+    *,
+    prift_scores: torch.Tensor | None = None,
+    prift_tau: float = 0.5,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute token-count-normalized weighted cross-entropy loss.
 
-    Supports three weighting modes using next-token causal shift:
+    Supports five weighting modes using next-token causal shift:
     - ``"sft"``:        ``w_t = 1``
     - ``"dft"``:        ``w_t = stop_grad(p_zs_t)``
     - ``"dft_bridge"``: ``w_t = stop_grad(p_zs_t + (1 - p_zs_t) * q0_t)``
+    - ``"prift_prob"``: ``w_t = p_ref(y*_t)`` (frozen 0-shot base prob, Wang et al.)
+    - ``"prift_mass"``: ``w_t = 1[u_t >= prift_tau]`` (frozen 0-shot cumulative mass, Wang et al.)
 
     Loss is normalized strictly by the count of supervised target tokens
-    (``mask.sum().clamp(min=1)``), never by ``w.sum()``.
+    (``mask.sum().clamp(min=1)``), never by ``w.sum()`` — matching both DFT and
+    ``wang-kee/PriFT`` (``fsdp_dft_trainer.py:594``) identically.
     """
     if mode not in VALID_LOSS_MODES:
         raise ValueError(f"Unsupported loss mode {mode!r}; expected one of {sorted(VALID_LOSS_MODES)}.")
@@ -41,6 +49,19 @@ def compute_weighted_sft_loss(
         raise ValueError(
             f"Expected q0_probs with shape {tuple(labels.shape)}, got {tuple(q0_probs.shape)}."
         )
+    if mode in {"prift_prob", "prift_mass"} and prift_scores is None:
+        raise ValueError(f"prift_scores must be provided when mode={mode!r}.")
+    if prift_scores is not None:
+        if not prift_scores.is_floating_point():
+            raise ValueError(
+                f"Expected floating-point prift_scores, got dtype={prift_scores.dtype}."
+            )
+        if prift_scores.shape != labels.shape:
+            raise ValueError(
+                f"Expected prift_scores with shape {tuple(labels.shape)}, got {tuple(prift_scores.shape)}."
+            )
+    if isinstance(prift_tau, bool) or not math.isfinite(float(prift_tau)) or not (0.0 <= float(prift_tau) <= 1.0):
+        raise ValueError(f"prift_tau must be a finite float in [0.0, 1.0], got {prift_tau!r}.")
 
     shift_logits = logits[:, :-1, :]
     shift_labels = labels[:, 1:]
@@ -56,25 +77,47 @@ def compute_weighted_sft_loss(
     if q0_probs is not None:
         shift_q0 = q0_probs[:, 1:].to(device=p_zs.device, dtype=p_zs.dtype).detach()
 
+    shift_prift: torch.Tensor | None = None
+    if prift_scores is not None:
+        shift_prift = prift_scores[:, 1:].to(device=p_zs.device, dtype=torch.float32).detach()
+        if bool((mask & ~torch.isfinite(shift_prift)).any().item()):
+            raise ValueError("Non-finite value detected in prift_scores on a supervised token.")
+        if bool((mask & ((shift_prift < 0.0) | (shift_prift > 1.0))).any().item()):
+            raise ValueError(
+                "Out-of-range value detected in prift_scores on a supervised token; expected [0.0, 1.0]."
+            )
+
     if mode == "sft":
         w = torch.ones_like(p_zs)
     elif mode == "dft":
         w = p_zs
-    else:  # mode == "dft_bridge"
+    elif mode == "dft_bridge":
         assert shift_q0 is not None
         w = p_zs + (1.0 - p_zs) * shift_q0
+    elif mode == "prift_prob":
+        assert shift_prift is not None
+        w = shift_prift
+    else:  # mode == "prift_mass"
+        assert shift_prift is not None
+        w = (shift_prift >= float(prift_tau)).to(dtype=token_logp.dtype)
 
-    w = w.detach()
+    w = torch.where(mask, w, torch.zeros_like(w)).detach()
 
     mask_f = mask.to(dtype=token_logp.dtype)
     n_tokens = mask_f.sum().clamp(min=1.0)
-    loss = -(w * token_logp * mask_f).sum() / n_tokens
+    loss = -torch.where(mask, w * token_logp, torch.zeros_like(token_logp)).sum() / n_tokens
 
     with torch.no_grad():
-        nll_unweighted = (-(token_logp * mask_f).sum() / n_tokens).item()
-        mean_p_zs = ((p_zs * mask_f).sum() / n_tokens).item()
-        mean_q0 = ((shift_q0 * mask_f).sum() / n_tokens).item() if shift_q0 is not None else 0.0
-        mean_weight = ((w * mask_f).sum() / n_tokens).item()
+        nll_unweighted = (
+            -torch.where(mask, token_logp, torch.zeros_like(token_logp)).sum() / n_tokens
+        ).item()
+        mean_p_zs = (torch.where(mask, p_zs, torch.zeros_like(p_zs)).sum() / n_tokens).item()
+        mean_q0 = (
+            (torch.where(mask, shift_q0, torch.zeros_like(shift_q0)).sum() / n_tokens).item()
+            if shift_q0 is not None
+            else 0.0
+        )
+        mean_weight = (w.sum() / n_tokens).item()
         frac_weight_lt_005 = (
             ((w < 0.05) & mask).to(dtype=token_logp.dtype).sum() / n_tokens
         ).item()

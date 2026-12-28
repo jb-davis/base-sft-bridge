@@ -794,6 +794,7 @@ def test_modular_run_cache_and_run_arm_cli_contracts() -> None:
         "--k_max": "16",
         "--tau_y": "0.05",
         "--alpha_y": "0.25",
+        "--prift_tau": "0.5",
         "--seed": "42",
         "--lr": "2e-5",
         "--global_batch_size": "64",
@@ -824,11 +825,13 @@ def test_modular_run_cache_and_run_arm_cli_contracts() -> None:
     assert parsed_train.k_max == 16
     assert parsed_train.tau_y == pytest.approx(0.05)
     assert parsed_train.alpha_y == pytest.approx(0.25)
-    kd_argv = [
-        ("set_kd" if prev == "--mode" else tok)
-        for prev, tok in zip([None, *_argv(train_flags)[:-1]], _argv(train_flags))
-    ]
-    assert train.parse_args(kd_argv).mode == "set_kd"
+    assert parsed_train.prift_tau == pytest.approx(0.5)
+    for extra_mode in ("set_kd", "prift_prob", "prift_mass"):
+        mode_argv = [
+            (extra_mode if prev == "--mode" else tok)
+            for prev, tok in zip([None, *_argv(train_flags)[:-1]], _argv(train_flags))
+        ]
+        assert train.parse_args(mode_argv).mode == extra_mode
     assert eval_benchmarks.parse_args(_argv(eval_flags)).use_vllm is True
     assert summarize_runs.parse_args(_argv(summary_flags)).output_root == "outputs/set_nll_runs/Llama-3.2-3B"
 
