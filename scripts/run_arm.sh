@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Standalone 1-GPU arm runner (train + evaluate a single arm for a single model).
+# Standalone arm runner (train + evaluate a single arm for a single model).
+# Runs on 1 GPU by default (or 2 GPUs for 8B ASFT with REF_DEVICE=auto).
 # Designed for running independent 1-GPU jobs concurrently across multiple GPUs
 # (e.g., two models on GPU 0 & GPU 1, or two arms of the same model on GPU 0 & GPU 1).
 #
@@ -10,7 +11,7 @@ set -euo pipefail
 #
 # Supported <ARM> values:
 #   base_0shot | base_4shot
-#   sft | dft | dft_bridge | prift_prob | prift_mass
+#   sft | dft | dft_bridge | prift_prob | prift_mass | asft
 #   set_nll_fs_blind | set_nll_fs_priv | set_nll_fs_overlap
 #   set_kd_fs_blind | set_kd_fs_overlap
 #   norm_sft_fs_blind | norm_sft_fs_priv | norm_sft_fs_overlap
@@ -30,7 +31,7 @@ MODEL="${1:-${MODEL:-Qwen/Qwen3-4B-Base}}"
 ARM="${2:-${ARM:-}}"
 if [[ -z "${ARM}" ]]; then
     echo "Usage: bash scripts/run_arm.sh <MODEL> <ARM>" >&2
-    echo "Arms: base_0shot, base_4shot, sft, dft, dft_bridge, prift_prob, prift_mass, set_nll_fs_{blind,priv,overlap}, set_kd_fs_{blind,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
+    echo "Arms: base_0shot, base_4shot, sft, dft, dft_bridge, prift_prob, prift_mass, asft, set_nll_fs_{blind,priv,overlap}, set_kd_fs_{blind,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
     exit 2
 fi
 
@@ -54,6 +55,9 @@ K_MAX="${K_MAX:-8}"
 TAU_Y="${TAU_Y:-0.0}"
 ALPHA_Y="${ALPHA_Y:-0.0}"
 PRIFT_TAU="${PRIFT_TAU:-0.5}"
+ASFT_KL_WEIGHT="${ASFT_KL_WEIGHT:-0.05}"
+ASFT_CHUNK_TOKENS="${ASFT_CHUNK_TOKENS:-256}"
+REF_DEVICE="${REF_DEVICE:-auto}"
 
 BENCHMARKS="${BENCHMARKS:-math500,amc23,minervamath,mmlu_pro}"
 USE_VLLM="${USE_VLLM:-1}"
@@ -87,7 +91,7 @@ case "${ARM}" in
         IS_BASE=1
         FEW_SHOT=1
         ;;
-    sft|dft|dft_bridge|prift_prob|prift_mass)
+    sft|dft|dft_bridge|prift_prob|prift_mass|asft)
         MODE="${ARM}"
         ;;
     set_nll_fs_blind|set_nll_fs_priv|set_nll_fs_overlap)
@@ -104,7 +108,7 @@ case "${ARM}" in
         ;;
     *)
         echo "[error] Unknown arm '${ARM}'." >&2
-        echo "Supported arms: base_0shot, base_4shot, sft, dft, dft_bridge, prift_prob, prift_mass, set_nll_fs_{blind,priv,overlap}, set_kd_fs_{blind,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
+        echo "Supported arms: base_0shot, base_4shot, sft, dft, dft_bridge, prift_prob, prift_mass, asft, set_nll_fs_{blind,priv,overlap}, set_kd_fs_{blind,overlap}, norm_sft_fs_{blind,priv,overlap}" >&2
         exit 2
         ;;
 esac
@@ -135,7 +139,7 @@ is_train_done() {
     "${PYTHON_BIN}" - \
         "${arm_dir}/train_config.json" \
         "${MODE}" "${SET_SOURCE}" "${TAU_ABS}" "${TAU_REL}" "${K_MAX}" "${TAU_Y}" "${ALPHA_Y}" \
-        "${PRIFT_TAU}" "${LR}" "${EPOCHS}" "${GLOBAL_BATCH_SIZE}" "${SEED}" "${MODEL}" <<'PY' || rc=$?
+        "${PRIFT_TAU}" "${ASFT_KL_WEIGHT}" "${LR}" "${EPOCHS}" "${GLOBAL_BATCH_SIZE}" "${SEED}" "${MODEL}" <<'PY' || rc=$?
 import json
 import math
 import sys
@@ -150,12 +154,13 @@ import sys
     req_ty,
     req_ay,
     req_ptau,
+    req_akl,
     req_lr,
     req_epochs,
     req_gbs,
     req_seed,
     req_model,
-) = sys.argv[1:15]
+) = sys.argv[1:16]
 try:
     with open(cfg_path, "r", encoding="utf-8") as fh:
         cfg = json.load(fh)
@@ -176,6 +181,10 @@ try:
     if req_mode == "prift_mass":
         saved_ptau = float(cfg.get("prift_tau", 0.5))
         if not math.isclose(saved_ptau, float(req_ptau), rel_tol=1e-6, abs_tol=1e-6):
+            sys.exit(2)
+    if req_mode == "asft":
+        saved_akl = float(cfg.get("asft_kl_weight", 0.05))
+        if not math.isclose(saved_akl, float(req_akl), rel_tol=1e-6, abs_tol=1e-12):
             sys.exit(2)
     if req_mode in ("set_nll", "set_kd", "norm_sft"):
         if str(cfg.get("set_source", "")) != req_src:
@@ -286,6 +295,13 @@ if [[ "${IS_BASE}" == "0" ]]; then
                 --prift_tau "${PRIFT_TAU}"
             )
         fi
+        if [[ "${MODE}" == "asft" ]]; then
+            train_cmd+=(
+                --asft_kl_weight "${ASFT_KL_WEIGHT}"
+                --asft_chunk_tokens "${ASFT_CHUNK_TOKENS}"
+                --ref_device "${REF_DEVICE}"
+            )
+        fi
         if [[ "${MODE}" == "set_nll" || "${MODE}" == "set_kd" || "${MODE}" == "norm_sft" ]]; then
             train_cmd+=(
                 --set_source "${SET_SOURCE}"
@@ -338,7 +354,11 @@ else
                 eval_cmd+=(--max_model_len "${MAX_MODEL_LEN}")
             fi
         fi
-        "${eval_cmd[@]}"
+        if [[ "${TENSOR_PARALLEL_SIZE}" == "1" && "${CUDA_VISIBLE_DEVICES:-}" == *,* ]]; then
+            CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES%%,*}" "${eval_cmd[@]}"
+        else
+            "${eval_cmd[@]}"
+        fi
     fi
 fi
 

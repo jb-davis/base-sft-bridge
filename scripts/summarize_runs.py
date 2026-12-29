@@ -33,15 +33,16 @@ _ARM_PRIORITY: dict[str, int] = {
     "dft_bridge": 4,
     "prift_prob": 5,
     "prift_mass": 6,
-    "set_nll_fs_blind": 8,
-    "set_nll_fs_priv": 9,
-    "set_nll_fs_overlap": 10,
-    "set_kd_fs_blind": 12,
-    "set_kd_fs_priv": 13,
-    "set_kd_fs_overlap": 14,
-    "norm_sft_fs_blind": 16,
-    "norm_sft_fs_priv": 17,
-    "norm_sft_fs_overlap": 18,
+    "asft": 8,
+    "set_nll_fs_blind": 10,
+    "set_nll_fs_priv": 11,
+    "set_nll_fs_overlap": 12,
+    "set_kd_fs_blind": 14,
+    "set_kd_fs_priv": 15,
+    "set_kd_fs_overlap": 16,
+    "norm_sft_fs_blind": 18,
+    "norm_sft_fs_priv": 19,
+    "norm_sft_fs_overlap": 20,
 }
 
 
@@ -50,13 +51,15 @@ def _arm_sort_key(arm_name: str) -> tuple[int, str]:
         return (_ARM_PRIORITY[arm_name], arm_name)
     if arm_name.startswith("prift_prob") or arm_name.startswith("prift_mass"):
         return (7, arm_name)
+    if arm_name.startswith("asft"):
+        return (9, arm_name)
     if arm_name.startswith("set_nll"):
-        return (11, arm_name)
+        return (13, arm_name)
     if arm_name.startswith("set_kd"):
-        return (15, arm_name)
+        return (17, arm_name)
     if arm_name.startswith("norm_sft"):
-        return (19, arm_name)
-    return (20, arm_name)
+        return (21, arm_name)
+    return (22, arm_name)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -157,6 +160,9 @@ def _load_train_diagnostics(arm_dir: Path) -> dict[str, Any] | None:
         "final_alt_mass_share": final_alt_mass_share,
         "final_kl_set": _as_optional_float((last_row or {}).get("kl_set")),
         "final_q_entropy": _as_optional_float((last_row or {}).get("mean_q_entropy")),
+        "asft_kl_weight": _as_optional_float((train_cfg or {}).get("asft_kl_weight")),
+        "final_dft_loss": _as_optional_float((last_row or {}).get("dft_loss")),
+        "final_kl_div": _as_optional_float((last_row or {}).get("kl_div")),
         "final_loss": _as_optional_float((last_row or {}).get("loss")),
         "final_step": (last_row or {}).get("step"),
     }

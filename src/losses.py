@@ -11,6 +11,7 @@ from src.sets import materialize_token_sets
 
 VALID_LOSS_MODES = frozenset({"sft", "dft", "dft_bridge", "prift_prob", "prift_mass"})
 VALID_SET_LOSS_MODES = frozenset({"set_nll", "norm_sft", "set_kd"})
+VALID_REF_LOSS_MODES = frozenset({"asft"})
 
 
 def compute_weighted_sft_loss(
@@ -339,10 +340,190 @@ def compute_set_loss(
     return loss, metrics
 
 
+def compute_asft_token_losses(
+    logits: torch.Tensor,
+    ref_logits: torch.Tensor,
+    targets: torch.Tensor,
+    kl_weight: float = 0.05,
+    *,
+    validate_inputs: bool = True,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute per-token exact ASFT loss on flattened valid target tokens ``[N, V]``.
+
+    Matches ``zhuchichi56/ASFT`` (ICLR 2026, ``verl/verl/trainer/fsdp_sft_trainer.py:528-548``
+    and ``train_v2.py:157-188``) verbatim:
+      ``l_t = stop_grad(p_theta(y*_t)) * (-log p_theta(y*_t)) + lambda * D_KL(p_ref || p_theta)``
+    where ``D_KL(p_ref || p_theta)`` is exact full-vocabulary forward KL computed in ``float32``
+    via ``F.kl_div(log_p_theta, log_p_ref, reduction="none", log_target=True).sum(dim=-1)``.
+
+    When ``validate_inputs=False`` (used inside hot chunk loops after caller validates target
+    bounds once per microbatch and checks final loss finiteness once per microbatch), executes
+    with zero host-device syncs so cross-GPU transfers stay fully overlapped.
+    """
+    if isinstance(kl_weight, bool) or not math.isfinite(float(kl_weight)) or float(kl_weight) < 0.0:
+        raise ValueError(f"kl_weight must be a finite float >= 0.0, got {kl_weight!r}.")
+    if logits.ndim != 2 or ref_logits.ndim != 2:
+        raise ValueError(
+            f"Expected 2D logits and ref_logits [N, V], got {tuple(logits.shape)} and {tuple(ref_logits.shape)}."
+        )
+    if logits.shape != ref_logits.shape:
+        raise ValueError(
+            f"Shape mismatch between logits {tuple(logits.shape)} and ref_logits {tuple(ref_logits.shape)}."
+        )
+    if targets.ndim != 1 or targets.shape[0] != logits.shape[0]:
+        raise ValueError(
+            f"Expected 1D targets of length {logits.shape[0]}, got {tuple(targets.shape)}."
+        )
+
+    n_tok, vocab_size = logits.shape
+    if n_tok == 0:
+        zero_vec = logits.reshape(-1)[:0].float().sum().expand(0)
+        zero_s = torch.zeros((), dtype=torch.float32, device=logits.device)
+        return zero_vec, {
+            "dft_sum": zero_s,
+            "kl_sum": zero_s,
+            "nll_sum": zero_s,
+            "p_zs_sum": zero_s,
+            "w_lt_005_sum": zero_s,
+        }
+
+    tgt = targets.to(device=logits.device, dtype=torch.long)
+    stu_f = logits.float()
+    # Move ref_logits in its native dtype (e.g. bfloat16) before upcasting to float32.
+    ref_detached = ref_logits.detach()
+    if ref_detached.device != stu_f.device:
+        ref_detached = ref_detached.to(device=stu_f.device, non_blocking=True)
+    ref_f = ref_detached.float()
+
+    if validate_inputs:
+        bad_flags = torch.stack(
+            [
+                (tgt < 0).any() | (tgt >= vocab_size).any(),
+                ~torch.isfinite(stu_f).all(),
+                ~torch.isfinite(ref_f).all(),
+            ]
+        ).tolist()
+        if bad_flags[0]:
+            raise ValueError(
+                f"Target IDs out of vocab range [0, {vocab_size}): "
+                f"min={int(tgt.min().item())}, max={int(tgt.max().item())}."
+            )
+        if bad_flags[1]:
+            raise ValueError("Non-finite values detected in student logits for ASFT loss.")
+        if bad_flags[2]:
+            raise ValueError("Non-finite values detected in reference logits for ASFT loss.")
+
+    log_q = F.log_softmax(stu_f, dim=-1)
+    token_logp = log_q.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
+    nll = -token_logp
+    p_zs = token_logp.exp().detach()
+    dft_tok = p_zs * nll
+
+    kl_w = float(kl_weight)
+    if kl_w == 0.0:
+        with torch.no_grad():
+            ref_log_p = F.log_softmax(ref_f, dim=-1)
+            kl_tok = F.kl_div(log_q.detach(), ref_log_p, reduction="none", log_target=True).sum(dim=-1)
+        total_tok = dft_tok
+    else:
+        ref_log_p = F.log_softmax(ref_f, dim=-1)
+        kl_tok = F.kl_div(log_q, ref_log_p, reduction="none", log_target=True).sum(dim=-1)
+        total_tok = dft_tok + kl_w * kl_tok
+
+    sums = {
+        "dft_sum": dft_tok.detach().sum(),
+        "kl_sum": kl_tok.detach().sum(),
+        "nll_sum": nll.detach().sum(),
+        "p_zs_sum": p_zs.sum(),
+        "w_lt_005_sum": (p_zs < 0.05).float().sum(),
+    }
+    return total_tok, sums
+
+
+def compute_asft_loss(
+    logits: torch.Tensor,
+    ref_logits: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    kl_weight: float = 0.05,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute exact full-sequence ASFT loss normalized by supervised target token count.
+
+    Applies causal shift (``logits[:, :-1]``, ``ref_logits[:, :-1]``, ``labels[:, 1:]``),
+    filters to supervised target tokens (``labels != -100``), and delegates to
+    :func:`compute_asft_token_losses`.
+    """
+    if isinstance(kl_weight, bool) or not math.isfinite(float(kl_weight)) or float(kl_weight) < 0.0:
+        raise ValueError(f"kl_weight must be a finite float >= 0.0, got {kl_weight!r}.")
+    if logits.ndim != 3 or ref_logits.ndim != 3:
+        raise ValueError(
+            f"Expected 3D logits and ref_logits (B, T, V), got {tuple(logits.shape)} and {tuple(ref_logits.shape)}."
+        )
+    if logits.shape != ref_logits.shape:
+        raise ValueError(
+            f"Shape mismatch between logits {tuple(logits.shape)} and ref_logits {tuple(ref_logits.shape)}."
+        )
+    if labels.shape != logits.shape[:2]:
+        raise ValueError(
+            f"Expected labels with shape {tuple(logits.shape[:2])}, got {tuple(labels.shape)}."
+        )
+
+    shift_labels = labels[:, 1:]
+    mask = shift_labels != -100
+    n_valid = int(mask.sum().item())
+    if n_valid == 0:
+        # Slice empty view so masked NaN/Inf never poison 0.0, preserve float32 + grad_fn.
+        zero_loss = logits.reshape(-1)[:0].float().sum()
+        return zero_loss, {
+            "dft_loss": 0.0,
+            "kl_div": 0.0,
+            "nll_unweighted": 0.0,
+            "mean_p_zs": 0.0,
+            "mean_q0": 0.0,
+            "mean_weight": 0.0,
+            "frac_weight_lt_005": 0.0,
+        }
+
+    flat_mask = mask.reshape(-1)
+    vocab_size = logits.shape[-1]
+    stu_sel = logits[:, :-1, :].reshape(-1, vocab_size)[flat_mask]
+    ref_sel = ref_logits[:, :-1, :].reshape(-1, vocab_size)[flat_mask]
+    tgt_sel = shift_labels.reshape(-1)[flat_mask]
+
+    tok_losses, sums = compute_asft_token_losses(
+        stu_sel, ref_sel, tgt_sel, kl_weight=kl_weight
+    )
+    denom = float(n_valid)
+    loss = tok_losses.sum() / denom
+    with torch.no_grad():
+        vals = torch.stack(
+            [
+                sums["dft_sum"],
+                sums["kl_sum"],
+                sums["nll_sum"],
+                sums["p_zs_sum"],
+                sums["w_lt_005_sum"],
+            ]
+        ).tolist()
+    metrics = {
+        "dft_loss": float(vals[0]) / denom,
+        "kl_div": float(vals[1]) / denom,
+        "nll_unweighted": float(vals[2]) / denom,
+        "mean_p_zs": float(vals[3]) / denom,
+        "mean_q0": 0.0,
+        "mean_weight": float(vals[3]) / denom,
+        "frac_weight_lt_005": float(vals[4]) / denom,
+    }
+    return loss, metrics
+
+
 __all__ = [
     "VALID_LOSS_MODES",
     "VALID_SET_LOSS_MODES",
+    "VALID_REF_LOSS_MODES",
     "compute_weighted_sft_loss",
     "compute_set_loss",
+    "compute_asft_token_losses",
+    "compute_asft_loss",
     "materialize_token_sets",
 ]

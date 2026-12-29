@@ -824,32 +824,39 @@ def test_run_arm_resume_guard_arm_sorting_and_calibrate_gates_parity(
         ).returncode
 
     # Exact match -> 0; tau_y mismatch -> 2.
-    assert _run_cfg_check("set_nll", "fs_blind", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 0
-    assert _run_cfg_check("set_nll", "fs_blind", "0.05", "0.25", "8", "0.05", "0.0", "0.5", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
+    assert _run_cfg_check("set_nll", "fs_blind", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.05", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 0
+    assert _run_cfg_check("set_nll", "fs_blind", "0.05", "0.25", "8", "0.05", "0.0", "0.5", "0.05", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
 
     # Fix-diff M2: Gentler-SFT LR / EPOCHS / SEED mismatch -> 2 (never silently reuse stale sft checkpoint!).
     cfg_file.write_text(json.dumps({**base_cfg, "mode": "sft"}), encoding="utf-8")
-    assert _run_cfg_check("sft", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 0
-    assert _run_cfg_check("sft", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "1e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
-    assert _run_cfg_check("sft", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "2e-5", "1", "64", "42", "Qwen/Qwen3-4B-Base") == 2
+    assert _run_cfg_check("sft", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.05", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 0
+    assert _run_cfg_check("sft", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.05", "1e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
+    assert _run_cfg_check("sft", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.05", "2e-5", "1", "64", "42", "Qwen/Qwen3-4B-Base") == 2
 
     # PriFT prift_mass prift_tau match / mismatch / null guard -> 0 / 2 / 2; prift_prob match -> 0.
     cfg_file.write_text(json.dumps({**base_cfg, "mode": "prift_mass", "prift_tau": 0.5}), encoding="utf-8")
-    assert _run_cfg_check("prift_mass", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 0
-    assert _run_cfg_check("prift_mass", "", "0.05", "0.25", "8", "0.0", "0.0", "0.4", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
+    assert _run_cfg_check("prift_mass", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.05", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 0
+    assert _run_cfg_check("prift_mass", "", "0.05", "0.25", "8", "0.0", "0.0", "0.4", "0.05", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
     cfg_file.write_text(json.dumps({**base_cfg, "mode": "prift_mass", "prift_tau": None}), encoding="utf-8")
-    assert _run_cfg_check("prift_mass", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
+    assert _run_cfg_check("prift_mass", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.05", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
     cfg_file.write_text(json.dumps({**base_cfg, "mode": "prift_prob", "prift_tau": 0.5}), encoding="utf-8")
-    assert _run_cfg_check("prift_prob", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 0
+    assert _run_cfg_check("prift_prob", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.05", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 0
+
+    # ASFT asft_kl_weight match / mismatch / null guard -> 0 / 2 / 2.
+    cfg_file.write_text(json.dumps({**base_cfg, "mode": "asft", "asft_kl_weight": 0.05}), encoding="utf-8")
+    assert _run_cfg_check("asft", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.05", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 0
+    assert _run_cfg_check("asft", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.10", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
+    cfg_file.write_text(json.dumps({**base_cfg, "mode": "asft", "asft_kl_weight": None}), encoding="utf-8")
+    assert _run_cfg_check("asft", "", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.05", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
 
     # Fix-diff M1: Malformed/non-dict or null numeric train_config.json must exit 2 (never rc=1 overwrite!).
     cfg_file.write_text("[]", encoding="utf-8")
-    assert _run_cfg_check("set_nll", "fs_blind", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
+    assert _run_cfg_check("set_nll", "fs_blind", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.05", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
     cfg_file.write_text(
         json.dumps({"mode": "set_nll", "set_source": "fs_blind", "k_max": None, "tau_y": None}),
         encoding="utf-8",
     )
-    assert _run_cfg_check("set_nll", "fs_blind", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
+    assert _run_cfg_check("set_nll", "fs_blind", "0.05", "0.25", "8", "0.0", "0.0", "0.5", "0.05", "2e-5", "2", "64", "42", "Qwen/Qwen3-4B-Base") == 2
 
     # Fix-diff M3: Verify summarize_runs.collect_arm_records extracts all 9 new set_kd/gating fields.
     sum_root = tmp_path / "sum_root"

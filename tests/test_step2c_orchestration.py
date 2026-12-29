@@ -795,6 +795,9 @@ def test_modular_run_cache_and_run_arm_cli_contracts() -> None:
         "--tau_y": "0.05",
         "--alpha_y": "0.25",
         "--prift_tau": "0.5",
+        "--asft_kl_weight": "0.05",
+        "--asft_chunk_tokens": "256",
+        "--ref_device": "auto",
         "--seed": "42",
         "--lr": "2e-5",
         "--global_batch_size": "64",
@@ -826,7 +829,10 @@ def test_modular_run_cache_and_run_arm_cli_contracts() -> None:
     assert parsed_train.tau_y == pytest.approx(0.05)
     assert parsed_train.alpha_y == pytest.approx(0.25)
     assert parsed_train.prift_tau == pytest.approx(0.5)
-    for extra_mode in ("set_kd", "prift_prob", "prift_mass"):
+    assert parsed_train.asft_kl_weight == pytest.approx(0.05)
+    assert parsed_train.asft_chunk_tokens == 256
+    assert parsed_train.ref_device == "auto"
+    for extra_mode in ("set_kd", "prift_prob", "prift_mass", "asft"):
         mode_argv = [
             (extra_mode if prev == "--mode" else tok)
             for prev, tok in zip([None, *_argv(train_flags)[:-1]], _argv(train_flags))

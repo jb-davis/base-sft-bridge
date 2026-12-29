@@ -1,4 +1,4 @@
-"""Full-parameter bfloat16 AdamW trainer for SFT, DFT, DFT-Bridge, Set-NLL, Set-KD, and Norm-SFT."""
+"""Full-parameter bfloat16 AdamW trainer for SFT, DFT, DFT-Bridge, PriFT, ASFT, Set-NLL, Set-KD, and Norm-SFT."""
 
 from __future__ import annotations
 
@@ -26,7 +26,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.losses import (
     VALID_LOSS_MODES,
+    VALID_REF_LOSS_MODES,
     VALID_SET_LOSS_MODES,
+    compute_asft_loss,
+    compute_asft_token_losses,
     compute_set_loss,
     compute_weighted_sft_loss,
 )
@@ -38,11 +41,12 @@ ALL_TRAIN_MODES: tuple[str, ...] = (
     "dft_bridge",
     "prift_prob",
     "prift_mass",
+    "asft",
     "set_nll",
     "set_kd",
     "norm_sft",
 )
-assert set(ALL_TRAIN_MODES) == (VALID_LOSS_MODES | VALID_SET_LOSS_MODES)
+assert set(ALL_TRAIN_MODES) == (VALID_LOSS_MODES | VALID_SET_LOSS_MODES | VALID_REF_LOSS_MODES)
 SET_SOURCES: tuple[str, ...] = ("fs_blind", "fs_priv", "fs_overlap")
 
 DTYPE_MAP = {
@@ -695,6 +699,277 @@ def cosine_lr_multiplier(step: int, total_steps: int, warmup_steps: int) -> floa
     return 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
+def _get_backbone(model: Any) -> Any | None:
+    """Return the inner transformer backbone emitting ``last_hidden_state`` (bypassing ``lm_head``)."""
+    base = getattr(model, "base_model", None)
+    if base is not None and base is not model:
+        return base
+    inner = getattr(model, "model", None)
+    if inner is not None and inner is not model:
+        return inner
+    return None
+
+
+def _get_final_logit_softcapping(model: Any) -> float | None:
+    """Read top-level ``config.final_logit_softcapping`` (matching HF ``forward`` exactly)."""
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        return None
+    cap = getattr(cfg, "final_logit_softcapping", None)
+    if cap is None or isinstance(cap, bool):
+        return None
+    cap_f = float(cap)
+    return cap_f if math.isfinite(cap_f) and cap_f > 0.0 else None
+
+
+def _supports_backbone_lm_head_split(model: Any) -> bool:
+    """Return True iff backbone + chunked ``lm_head`` matches full ``model.forward()`` exactly."""
+    if hasattr(model, "peft_config"):
+        return False
+    cfg = getattr(model, "config", None)
+    logit_scale = getattr(cfg, "logit_scale", None) if cfg is not None else None
+    if (
+        logit_scale is not None
+        and not isinstance(logit_scale, bool)
+        and not math.isclose(float(logit_scale), 1.0, rel_tol=1e-6, abs_tol=1e-6)
+    ):
+        return False
+    backbone = _get_backbone(model)
+    if backbone is None:
+        return False
+    get_out = getattr(model, "get_output_embeddings", None)
+    return callable(get_out) and get_out() is not None
+
+
+def _canonicalize_device(dev: torch.device) -> torch.device:
+    """Resolve bare ``cuda`` to ``cuda:<current_device>`` so device equality is exact."""
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def _resolve_ref_device(ref_device: torch.device | str | None, device: torch.device) -> torch.device:
+    """Resolve and validate frozen reference model device: ``auto`` uses a second GPU when available."""
+    dev = _canonicalize_device(device)
+    if ref_device is None or (isinstance(ref_device, str) and ref_device.strip().lower() == "auto"):
+        if dev.type == "cuda" and torch.cuda.device_count() >= 2:
+            cur_idx = dev.index if dev.index is not None else 0
+            alt_idx = 1 if cur_idx == 0 else 0
+            return torch.device("cuda", alt_idx)
+        return dev
+    try:
+        resolved = _canonicalize_device(torch.device(ref_device))
+    except (RuntimeError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid --ref_device {ref_device!r}: {exc}") from exc
+    if resolved.type == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError(f"Requested CUDA --ref_device {ref_device!r}, but CUDA is unavailable.")
+        if resolved.index is not None and not (0 <= resolved.index < torch.cuda.device_count()):
+            raise ValueError(
+                f"Requested --ref_device {ref_device!r} out of range for "
+                f"{torch.cuda.device_count()} visible CUDA device(s)."
+            )
+    return resolved
+
+
+def _compute_and_backward_asft_microbatch(
+    *,
+    model: torch.nn.Module,
+    ref_model: torch.nn.Module,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    labels: torch.Tensor,
+    step_total_tokens: int,
+    kl_weight: float,
+    chunk_tokens: int,
+    device: torch.device,
+    ref_device: torch.device,
+    q0_probs: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Run exact ASFT forward + backward for one microbatch with global-batch token scaling.
+
+    When both ``model`` and ``ref_model`` expose a clean ``backbone`` + ``lm_head`` split
+    (Llama, Qwen3, Gemma-3 causal & VLM), invokes the inner backbones directly (bypassing
+    full-sequence ``lm_head`` materialization completely), shifts hidden states & labels
+    before filtering to valid target tokens, and loops over ``chunk_tokens`` slices so peak
+    logit memory stays O(chunk_tokens * V) and cross-GPU transfers only move ``[chunk, V]``
+    in native dtype with zero per-chunk host syncs.
+    Falls back to full-logits :func:`compute_asft_loss` for PEFT or non-split models.
+    """
+    device = _canonicalize_device(device)
+    ref_device = _canonicalize_device(ref_device)
+    shift_labels = labels[:, 1:]
+    valid_mask = shift_labels != -100
+    flat_idx = valid_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+    n_valid = int(flat_idx.numel())
+    if n_valid == 0:
+        return torch.zeros((), dtype=torch.float32, device=device), {
+            "dft_loss": 0.0,
+            "kl_div": 0.0,
+            "nll_unweighted": 0.0,
+            "mean_p_zs": 0.0,
+            "mean_q0": 0.0,
+            "mean_weight": 0.0,
+            "frac_weight_lt_005": 0.0,
+        }
+
+    mean_q0_val = 0.0
+    if q0_probs is not None:
+        with torch.no_grad():
+            q0_sel = q0_probs[:, 1:].reshape(-1).index_select(0, flat_idx.to(q0_probs.device))
+            mean_q0_val = float(q0_sel.float().mean().item())
+
+    inv_global = 1.0 / float(max(step_total_tokens, 1))
+    if _supports_backbone_lm_head_split(model) and _supports_backbone_lm_head_split(ref_model):
+        stu_backbone = _get_backbone(model)
+        ref_backbone = _get_backbone(ref_model)
+        assert stu_backbone is not None and ref_backbone is not None
+        stu_lm_head = model.get_output_embeddings()
+        ref_lm_head = ref_model.get_output_embeddings()
+        stu_softcap = _get_final_logit_softcapping(model)
+        ref_softcap = _get_final_logit_softcapping(ref_model)
+
+        y_sel = shift_labels.reshape(-1).index_select(0, flat_idx)
+        # Validate target bounds once per microbatch (not per chunk).
+        lm_w = getattr(stu_lm_head, "weight", None)
+        vocab_size_hint = int(lm_w.shape[0]) if isinstance(lm_w, torch.Tensor) and lm_w.ndim == 2 else None
+        if vocab_size_hint is not None:
+            if bool(((y_sel < 0) | (y_sel >= vocab_size_hint)).any().item()):
+                raise ValueError(
+                    f"Target IDs out of vocab range [0, {vocab_size_hint}): "
+                    f"min={int(y_sel.min().item())}, max={int(y_sel.max().item())}."
+                )
+
+        # 1) Student backbone forward (bypasses full-sequence lm_head completely)
+        stu_out = stu_backbone(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            use_cache=False,
+        )
+        stu_hidden = stu_out.last_hidden_state  # [B, L, H]
+        # Causal shift BEFORE filtering to valid target tokens
+        h_stu_sel = stu_hidden[:, :-1, :].reshape(-1, stu_hidden.shape[-1]).index_select(0, flat_idx)
+        del stu_out, stu_hidden
+
+        # 2) Frozen reference backbone forward on ref_device (also bypasses full-sequence lm_head)
+        with torch.no_grad():
+            if ref_device == device:
+                ref_ids, ref_mask, ref_flat_idx = input_ids, attention_mask, flat_idx
+            else:
+                ref_ids = input_ids.to(ref_device, non_blocking=True)
+                ref_mask = attention_mask.to(ref_device, non_blocking=True)
+                ref_flat_idx = flat_idx.to(ref_device, non_blocking=True)
+            ref_out = ref_backbone(
+                input_ids=ref_ids,
+                attention_mask=ref_mask,
+                use_cache=False,
+            )
+            ref_hidden = ref_out.last_hidden_state  # [B, L, H_ref]
+            h_ref_sel = (
+                ref_hidden[:, :-1, :].reshape(-1, ref_hidden.shape[-1]).index_select(0, ref_flat_idx)
+            )
+            del ref_out, ref_hidden
+            if ref_device != device:
+                del ref_ids, ref_mask, ref_flat_idx
+
+        grad_h_stu = torch.empty_like(h_stu_sel)
+
+        loss_sum_t = torch.zeros((), dtype=torch.float32, device=device)
+        dft_sum_t = torch.zeros((), dtype=torch.float32, device=device)
+        kl_sum_t = torch.zeros((), dtype=torch.float32, device=device)
+        nll_sum_t = torch.zeros((), dtype=torch.float32, device=device)
+        p_zs_sum_t = torch.zeros((), dtype=torch.float32, device=device)
+        w_lt_005_sum_t = torch.zeros((), dtype=torch.float32, device=device)
+
+        # 3) Chunked lm_head + exact float32 forward KL backward (O(chunk_tokens * V), zero per-chunk syncs)
+        for start in range(0, n_valid, chunk_tokens):
+            end = min(start + chunk_tokens, n_valid)
+            h_c = h_stu_sel[start:end].detach().requires_grad_(True)
+            stu_logits_c = stu_lm_head(h_c)
+            if stu_softcap is not None:
+                stu_logits_c = torch.tanh(stu_logits_c.float() / stu_softcap) * stu_softcap
+
+            with torch.no_grad():
+                ref_logits_c = ref_lm_head(h_ref_sel[start:end])
+                # Transfer native dtype (e.g. bfloat16) across PCIe before any float32 softcap cast.
+                if ref_device != device:
+                    ref_logits_c = ref_logits_c.to(device, non_blocking=True)
+                if ref_softcap is not None:
+                    ref_logits_c = torch.tanh(ref_logits_c.float() / ref_softcap) * ref_softcap
+
+            tok_losses, c_sums = compute_asft_token_losses(
+                stu_logits_c,
+                ref_logits_c,
+                y_sel[start:end],
+                kl_weight=kl_weight,
+                validate_inputs=False,
+            )
+            chunk_sum = tok_losses.sum()
+            scaled_chunk = chunk_sum * inv_global
+            scaled_chunk.backward()
+
+            assert h_c.grad is not None
+            grad_h_stu[start:end] = h_c.grad
+
+            loss_sum_t = loss_sum_t + chunk_sum.detach().float()
+            dft_sum_t = dft_sum_t + c_sums["dft_sum"].float()
+            kl_sum_t = kl_sum_t + c_sums["kl_sum"].float()
+            nll_sum_t = nll_sum_t + c_sums["nll_sum"].float()
+            p_zs_sum_t = p_zs_sum_t + c_sums["p_zs_sum"].float()
+            w_lt_005_sum_t = w_lt_005_sum_t + c_sums["w_lt_005_sum"].float()
+
+            del h_c, stu_logits_c, ref_logits_c, tok_losses, chunk_sum, scaled_chunk, c_sums
+
+        del h_ref_sel, y_sel
+        if h_stu_sel.requires_grad:
+            h_stu_sel.backward(grad_h_stu)
+        del h_stu_sel, grad_h_stu
+
+        denom = float(n_valid)
+        vals = torch.stack(
+            [loss_sum_t, dft_sum_t, kl_sum_t, nll_sum_t, p_zs_sum_t, w_lt_005_sum_t]
+        ).tolist()
+        if not math.isfinite(float(vals[0])):
+            raise ValueError("Non-finite ASFT loss detected in chunked microbatch.")
+        metrics = {
+            "dft_loss": float(vals[1]) / denom,
+            "kl_div": float(vals[2]) / denom,
+            "nll_unweighted": float(vals[3]) / denom,
+            "mean_p_zs": float(vals[4]) / denom,
+            "mean_q0": mean_q0_val,
+            "mean_weight": float(vals[4]) / denom,
+            "frac_weight_lt_005": float(vals[5]) / denom,
+        }
+        return loss_sum_t * inv_global, metrics
+
+    # Fallback path for PEFT or custom models without a standard backbone/lm_head split
+    outputs = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    with torch.no_grad():
+        if ref_device == device:
+            ref_out = ref_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+            ref_logits = ref_out.logits
+        else:
+            ref_out = ref_model(
+                input_ids=input_ids.to(ref_device, non_blocking=True),
+                attention_mask=attention_mask.to(ref_device, non_blocking=True),
+                use_cache=False,
+            )
+            ref_logits = ref_out.logits.to(device, non_blocking=True)
+    mb_loss, metrics = compute_asft_loss(
+        logits=outputs.logits,
+        ref_logits=ref_logits,
+        labels=labels,
+        kl_weight=kl_weight,
+    )
+    metrics["mean_q0"] = mean_q0_val
+    token_weight = float(n_valid) * inv_global
+    if mb_loss.requires_grad:
+        (mb_loss * token_weight).backward()
+    scaled_loss_t = mb_loss.detach().float() * token_weight
+    del outputs, ref_out, ref_logits, mb_loss
+    return scaled_loss_t, metrics
+
+
 def build_optimizer(
     model: torch.nn.Module,
     lr: float,
@@ -746,6 +1021,10 @@ def train_loop(
     tau_y: float = 0.0,
     alpha_y: float = 0.0,
     prift_tau: float = 0.5,
+    asft_kl_weight: float = 0.05,
+    asft_chunk_tokens: int = 256,
+    ref_model: torch.nn.Module | None = None,
+    ref_device: torch.device | str | None = None,
     precomputed_set_diagnostics: Mapping[str, Any] | None = None,
     _precomputed_set_diagnostics: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -758,6 +1037,21 @@ def train_loop(
         or not (0.0 <= float(prift_tau) <= 1.0)
     ):
         raise ValueError(f"prift_tau must be a finite float in [0.0, 1.0], got {prift_tau!r}.")
+    if (
+        isinstance(asft_kl_weight, bool)
+        or not math.isfinite(float(asft_kl_weight))
+        or float(asft_kl_weight) < 0.0
+    ):
+        raise ValueError(
+            f"asft_kl_weight must be a finite float >= 0.0, got {asft_kl_weight!r}."
+        )
+    if isinstance(asft_chunk_tokens, bool) or int(asft_chunk_tokens) < 1:
+        raise ValueError(f"asft_chunk_tokens must be >= 1, got {asft_chunk_tokens!r}.")
+    if mode == "asft":
+        if ref_model is None:
+            raise ValueError("mode='asft' requires a frozen ref_model.")
+        if ref_model is model:
+            raise ValueError("ref_model must be a separate frozen copy, not the trainable model itself.")
     if micro_batch_size < 1 or global_batch_size < 1:
         raise ValueError(
             f"micro_batch_size ({micro_batch_size}) and global_batch_size "
@@ -875,13 +1169,24 @@ def train_loop(
         )
 
     set_seed(seed)
-    device = torch.device(device)
+    device = _canonicalize_device(torch.device(device))
     model.to(device)
     if hasattr(model, "config"):
         model.config.use_cache = False
     if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable()
     model.train()
+
+    resolved_ref_device: torch.device | None = None
+    if mode == "asft":
+        assert ref_model is not None
+        resolved_ref_device = _resolve_ref_device(ref_device, device)
+        ref_model.to(resolved_ref_device)
+        if hasattr(ref_model, "config"):
+            ref_model.config.use_cache = False
+        ref_model.eval()
+        for param in ref_model.parameters():
+            param.requires_grad_(False)
 
     grad_accum_steps = global_batch_size // micro_batch_size
     steps_per_epoch = len(prepared_records) // global_batch_size
@@ -972,6 +1277,9 @@ def train_loop(
                     "mean_weight": 0.0,
                     "frac_weight_lt_005": 0.0,
                 }
+                if mode == "asft":
+                    agg_metrics["dft_loss"] = 0.0
+                    agg_metrics["kl_div"] = 0.0
 
             for mb, mb_tokens in zip(micro_batches, micro_token_counts):
                 if mb_tokens == 0:
@@ -983,58 +1291,76 @@ def train_loop(
                 input_ids = mb["input_ids"].to(device, non_blocking=True)
                 attention_mask = mb["attention_mask"].to(device, non_blocking=True)
                 labels = mb["labels"].to(device, non_blocking=True)
-
-                outputs = model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    use_cache=False,
-                )
-
-                if is_set_mode:
-                    assert mb.get("s_ids") is not None
-                    s_ids = mb["s_ids"].to(device, non_blocking=True)
-                    s_weights_cpu = mb.get("s_weights")
-                    s_weights = (
-                        s_weights_cpu.to(device, non_blocking=True)
-                        if s_weights_cpu is not None
-                        else None
-                    )
-                    mb_loss, mb_metrics = compute_set_loss(
-                        logits=outputs.logits,
-                        labels=labels,
-                        s_ids=s_ids,
-                        mode=mode,
-                        s_weights=s_weights,
-                    )
-                    del s_ids, s_weights
-                else:
-                    q0_tensor = mb["q0_probs"]
-                    q0_probs = (
-                        q0_tensor.to(device, non_blocking=True)
-                        if q0_tensor is not None
-                        else None
-                    )
-                    prift_tensor = mb.get("prift_scores")
-                    prift_scores = (
-                        prift_tensor.to(device, non_blocking=True)
-                        if prift_tensor is not None
-                        else None
-                    )
-                    mb_loss, mb_metrics = compute_weighted_sft_loss(
-                        logits=outputs.logits,
-                        labels=labels,
-                        q0_probs=q0_probs,
-                        mode=mode,
-                        prift_scores=prift_scores,
-                        prift_tau=prift_tau,
-                    )
-                    del q0_probs, prift_scores
-
                 token_weight = float(mb_tokens) / float(step_total_tokens)
-                agg_loss_t = agg_loss_t + mb_loss.detach().float() * token_weight
-                (mb_loss * token_weight).backward()
-                # Release full-vocab logits immediately before next forward / optimizer.step().
-                del outputs, mb_loss, input_ids, attention_mask, labels
+
+                if mode == "asft":
+                    assert ref_model is not None and resolved_ref_device is not None
+                    scaled_mb_loss_t, mb_metrics = _compute_and_backward_asft_microbatch(
+                        model=model,
+                        ref_model=ref_model,
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        labels=labels,
+                        step_total_tokens=step_total_tokens,
+                        kl_weight=float(asft_kl_weight),
+                        chunk_tokens=int(asft_chunk_tokens),
+                        device=device,
+                        ref_device=resolved_ref_device,
+                        q0_probs=mb.get("q0_probs"),
+                    )
+                    agg_loss_t = agg_loss_t + scaled_mb_loss_t
+                    del scaled_mb_loss_t, input_ids, attention_mask, labels
+                else:
+                    outputs = model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        use_cache=False,
+                    )
+
+                    if is_set_mode:
+                        assert mb.get("s_ids") is not None
+                        s_ids = mb["s_ids"].to(device, non_blocking=True)
+                        s_weights_cpu = mb.get("s_weights")
+                        s_weights = (
+                            s_weights_cpu.to(device, non_blocking=True)
+                            if s_weights_cpu is not None
+                            else None
+                        )
+                        mb_loss, mb_metrics = compute_set_loss(
+                            logits=outputs.logits,
+                            labels=labels,
+                            s_ids=s_ids,
+                            mode=mode,
+                            s_weights=s_weights,
+                        )
+                        del s_ids, s_weights
+                    else:
+                        q0_tensor = mb["q0_probs"]
+                        q0_probs = (
+                            q0_tensor.to(device, non_blocking=True)
+                            if q0_tensor is not None
+                            else None
+                        )
+                        prift_tensor = mb.get("prift_scores")
+                        prift_scores = (
+                            prift_tensor.to(device, non_blocking=True)
+                            if prift_tensor is not None
+                            else None
+                        )
+                        mb_loss, mb_metrics = compute_weighted_sft_loss(
+                            logits=outputs.logits,
+                            labels=labels,
+                            q0_probs=q0_probs,
+                            mode=mode,
+                            prift_scores=prift_scores,
+                            prift_tau=prift_tau,
+                        )
+                        del q0_probs, prift_scores
+
+                    agg_loss_t = agg_loss_t + mb_loss.detach().float() * token_weight
+                    (mb_loss * token_weight).backward()
+                    # Release full-vocab logits immediately before next forward / optimizer.step().
+                    del outputs, mb_loss, input_ids, attention_mask, labels
 
                 for k in agg_metrics:
                     agg_metrics[k] += mb_metrics[k] * token_weight
@@ -1097,10 +1423,15 @@ def train_loop(
                         flush=True,
                     )
                 else:
+                    asft_extra = (
+                        f" dft={agg_metrics['dft_loss']:.4f} kl={agg_metrics['kl_div']:.4f}"
+                        if mode == "asft"
+                        else ""
+                    )
                     print(
                         f"[train:{mode}] step={global_step}/{total_steps} "
                         f"epoch={row['epoch']:.2f} lr={current_lr:.2e} "
-                        f"loss={agg_loss:.4f} nll={agg_metrics['nll_unweighted']:.4f} "
+                        f"loss={agg_loss:.4f}{asft_extra} nll={agg_metrics['nll_unweighted']:.4f} "
                         f"p_zs={agg_metrics['mean_p_zs']:.3f} q0={agg_metrics['mean_q0']:.3f} "
                         f"w={agg_metrics['mean_weight']:.3f} "
                         f"w<0.05={agg_metrics['frac_weight_lt_005']:.3f} "
@@ -1160,7 +1491,7 @@ def _copy_multimodal_processor_files(model_id: str, final_dir: Path) -> None:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Full-parameter bfloat16 trainer for SFT, DFT, DFT-Bridge, PriFT, Set-NLL, Set-KD, and Norm-SFT."
+            "Full-parameter bfloat16 trainer for SFT, DFT, DFT-Bridge, PriFT, ASFT, Set-NLL, Set-KD, and Norm-SFT."
         )
     )
     parser.add_argument("--model_id", type=str, default="Qwen/Qwen3-1.7B-Base")
@@ -1174,6 +1505,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tau_y", type=float, default=0.0)
     parser.add_argument("--alpha_y", type=float, default=0.0)
     parser.add_argument("--prift_tau", type=float, default=0.5)
+    parser.add_argument("--asft_kl_weight", type=float, default=0.05)
+    parser.add_argument("--asft_chunk_tokens", type=int, default=256)
+    parser.add_argument("--ref_device", type=str, default="auto")
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--weight_decay", type=float, default=0.01)
     parser.add_argument("--max_grad_norm", type=float, default=1.0)
@@ -1211,8 +1545,23 @@ def main(argv: Sequence[str] | None = None) -> None:
         or not (0.0 <= float(args.prift_tau) <= 1.0)
     ):
         raise ValueError(f"--prift_tau must be a finite float in [0.0, 1.0], got {args.prift_tau!r}.")
-    device = torch.device(args.device)
+    if (
+        isinstance(args.asft_kl_weight, bool)
+        or not math.isfinite(float(args.asft_kl_weight))
+        or float(args.asft_kl_weight) < 0.0
+    ):
+        raise ValueError(
+            f"--asft_kl_weight must be a finite float >= 0.0, got {args.asft_kl_weight!r}."
+        )
+    if int(args.asft_chunk_tokens) < 1:
+        raise ValueError(
+            f"--asft_chunk_tokens must be >= 1, got {args.asft_chunk_tokens!r}."
+        )
+    device = _canonicalize_device(torch.device(args.device))
     dtype = resolve_dtype(args.dtype, device)
+    resolved_ref_device: torch.device | None = (
+        _resolve_ref_device(args.ref_device, device) if args.mode == "asft" else None
+    )
 
     print(
         f"[train:{args.mode}] Loading cache from {args.cache_path}",
@@ -1259,12 +1608,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     del raw_records, payload
 
     model = AutoModelForCausalLM.from_pretrained(args.model_id, torch_dtype=dtype)
+    ref_model: torch.nn.Module | None = None
+    if args.mode == "asft":
+        assert resolved_ref_device is not None
+        print(
+            f"[train:asft] Loading frozen reference model {args.model_id} on {resolved_ref_device} "
+            f"({dtype}, kl_weight={args.asft_kl_weight}, chunk_tokens={args.asft_chunk_tokens})",
+            flush=True,
+        )
+        ref_model = AutoModelForCausalLM.from_pretrained(args.model_id, torch_dtype=dtype)
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     config_payload: dict[str, Any] = {
         **vars(args),
         "resolved_dtype": str(dtype),
+        "resolved_ref_device": str(resolved_ref_device) if resolved_ref_device is not None else None,
         "n_records": len(prepared_records),
         "cache_metadata": cache_meta,
     }
@@ -1300,6 +1659,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         tau_y=args.tau_y,
         alpha_y=args.alpha_y,
         prift_tau=args.prift_tau,
+        asft_kl_weight=args.asft_kl_weight,
+        asft_chunk_tokens=args.asft_chunk_tokens,
+        ref_model=ref_model,
+        ref_device=resolved_ref_device,
         precomputed_set_diagnostics=set_diagnostics,
     )
 
