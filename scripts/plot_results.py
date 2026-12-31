@@ -330,6 +330,7 @@ def plot_fig1_trajectories(
                 zorder=2,
             )
 
+        macro_endpoints: list[tuple[float, str, dict[str, Any]]] = []
         for mkey in plot_methods:
             if len(macro_trajs[mkey]) != len(MODELS):
                 continue
@@ -341,21 +342,27 @@ def plot_fig1_trajectories(
                 color=st["color"],
                 marker=st["marker"],
                 linestyle=st["linestyle"],
-                linewidth=2.3 if mkey in ("set_kd_suf", "sft", "dft") else 1.9,
-                markersize=6.2,
+                linewidth=2.3 if mkey in ("set_kd_suf", "sft", "dft") else 1.85,
+                markersize=6.0,
                 zorder=st["zorder"],
             )
-            # Annotate final step-200 macro value cleanly on right edge
-            offset_y = 0.0
-            if r_idx == 1 and mkey == "sft":
-                offset_y = -0.65
-            elif r_idx == 1 and mkey == "set_kd_suf":
-                offset_y = 0.45
+            macro_endpoints.append((float(ys_macro[2]), mkey, st))
+
+        # Place right-edge labels cleanly without overlap using greedy vertical spacing
+        macro_endpoints.sort(key=lambda t: t[0])
+        min_gap = 1.45 if r_idx == 0 else 0.92
+        placed_ys: list[float] = []
+        for y_val, _, _ in macro_endpoints:
+            if placed_ys and y_val - placed_ys[-1] < min_gap:
+                placed_ys.append(placed_ys[-1] + min_gap)
+            else:
+                placed_ys.append(y_val)
+        for (y_val, mkey, st), y_lbl in zip(macro_endpoints, placed_ys):
             ax_m.text(
-                2.07,
-                float(ys_macro[2]) + offset_y,
-                f"{ys_macro[2]:.1f}%",
-                fontsize=7.8,
+                2.08,
+                y_lbl,
+                f"{y_val:.1f}%",
+                fontsize=7.6,
                 fontweight="bold" if mkey == "set_kd_suf" else "normal",
                 color=st["color"],
                 va="center",
@@ -363,8 +370,8 @@ def plot_fig1_trajectories(
 
         ax_m.set_xticks(x_ticks)
         ax_m.set_xticklabels(x_labels)
-        ax_m.set_xlim(-0.2, 2.52)
-        ax_m.margins(y=0.14)
+        ax_m.set_xlim(-0.2, 2.58)
+        ax_m.margins(y=0.16)
 
     ordered_handles = [legend_handles[k] for k in plot_methods if k in legend_handles]
     ordered_labels = [METHOD_STYLE[k]["label"] for k in plot_methods if k in legend_handles]
@@ -772,6 +779,142 @@ def plot_fig4_deltas_and_passk(
 
 
 # ---------------------------------------------------------------------------
+# Figure 5: Starting Policy Entropy H_0 vs. Stage-2 RL Performance
+# ---------------------------------------------------------------------------
+
+
+def plot_fig5_entropy_bottleneck(
+    results_dir: Path,
+    s2: Mapping[str, dict[str, dict[str, Any]]],
+    s2_map: Mapping[str, dict[str, str]],
+    active_methods: Sequence[str],
+    out_dir: Path,
+) -> None:
+    """Plot Stage-2 RL deltas vs. starting policy entropy H_0 across all Stage-1 bridges."""
+    bridge_methods = [m for m in active_methods if m not in ("base_0shot", "set_alt")]
+    model_markers = {"Llama-3.1-8B": "o", "Qwen3-4B-Base": "s", "gemma-3-4b-pt": "^"}
+
+    # Collect (H_0, delta_math3, delta_numina_p16, model, method) for every Stage-1 bridge
+    pts: list[tuple[float, float, float, str, str]] = []
+    for model in MODELS:
+        if "sft" not in s2[model]:
+            continue
+        sft_m3 = _avg_acc(s2[model]["sft"], BENCHMARKS_MATH)
+        sft_jpath = results_dir / "stage2_grpo" / model / "sft_metrics.jsonl"
+        if not sft_jpath.is_file():
+            continue
+        sft_p16 = 100.0 * float(np.mean([r["pass_at_g"] for r in _load_jsonl(sft_jpath)[-20:]]))
+
+        for mkey in bridge_methods:
+            concrete = s2_map[model].get(mkey)
+            if concrete is None or concrete not in s2[model]:
+                continue
+            jpath = results_dir / "stage2_grpo" / model / f"{concrete}_metrics.jsonl"
+            if not jpath.is_file():
+                continue
+            rows = _load_jsonl(jpath)
+            h0 = float(np.mean([r["entropy"] for r in rows[:10]]))
+            m3_delta = _avg_acc(s2[model][concrete], BENCHMARKS_MATH) - sft_m3
+            p16_delta = 100.0 * float(np.mean([r["pass_at_g"] for r in rows[-20:]])) - sft_p16
+            pts.append((h0, m3_delta, p16_delta, model, mkey))
+
+    if len(pts) < 4:
+        return
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.6, 4.9))
+    panel_specs = [
+        (1, "Stage-2 Math-3 Avg Δ vs. SFT+GRPO (pp)", "Held-Out Math Benchmarks (Step 200)"),
+        (2, "Unseen NuminaMath pass@16 Δ vs. SFT+GRPO (pp)", "Unseen RL Rollout pass@16 (Steps 181–200)"),
+    ]
+
+    log_h = np.log10(np.array([max(p[0], 1e-3) for p in pts], dtype=np.float64))
+
+    for ax, (val_idx, ylabel, title) in zip(axes, panel_specs):
+        ys = np.array([p[val_idx] for p in pts], dtype=np.float64)
+        ax.axhline(0.0, color="#0072B2", linestyle="--", linewidth=1.1, alpha=0.65, zorder=1)
+
+        # Log-linear trendline + Pearson r(log10(H_0), delta)
+        slope, intercept = np.polyfit(log_h, ys, 1)
+        xs_fit = np.linspace(float(log_h.min()) - 0.08, float(log_h.max()) + 0.08, 100)
+        ax.plot(
+            10.0**xs_fit,
+            slope * xs_fit + intercept,
+            color="#333333",
+            linestyle=":",
+            linewidth=1.5,
+            alpha=0.8,
+            zorder=2,
+        )
+        r_val = float(np.corrcoef(log_h, ys)[0, 1])
+
+        for h0, m3_d, p16_d, model, mkey in pts:
+            y_v = m3_d if val_idx == 1 else p16_d
+            st = METHOD_STYLE[mkey]
+            ax.scatter(
+                [h0],
+                [y_v],
+                color=st["color"],
+                marker=model_markers[model],
+                s=85,
+                edgecolors="white",
+                linewidths=0.8,
+                zorder=5,
+            )
+
+        ax.set_xscale("log")
+        ax.set_xticks([0.02, 0.05, 0.1, 0.2, 0.5])
+        ax.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
+        ax.set_xlabel(r"Starting Policy Entropy Entering GRPO  $H_0$ (nats, log scale)")
+        ax.set_ylabel(ylabel)
+        ax.set_title(title, pad=8)
+        ax.text(
+            0.04,
+            0.94,
+            f"Pearson $r(\\log H_0, \\Delta) = {r_val:+.2f}$  (n={len(pts)} runs)",
+            transform=ax.transAxes,
+            fontsize=8.6,
+            fontweight="bold",
+            va="top",
+            bbox={"facecolor": "white", "alpha": 0.9, "edgecolor": "#CCCCCC", "pad": 3.0},
+        )
+        ax.margins(x=0.14, y=0.16)
+
+    # Combined clean legends: Method (color) + Model family (marker shape)
+    method_handles = [
+        plt.Line2D(
+            [0], [0], marker="o", color="w", markerfacecolor=METHOD_STYLE[k]["color"],
+            markersize=8, label=METHOD_STYLE[k]["label"]
+        )
+        for k in bridge_methods
+    ]
+    model_handles = [
+        plt.Line2D(
+            [0], [0], marker=model_markers[m], color="w", markerfacecolor="#444444",
+            markersize=8, label=MODEL_SHORT[m]
+        )
+        for m in MODELS
+    ]
+    fig.legend(
+        method_handles + model_handles,
+        [h.get_label() for h in method_handles + model_handles],
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.04),
+        ncol=4,
+        frameon=True,
+        framealpha=0.95,
+        edgecolor="#DDDDDD",
+    )
+    fig.suptitle(
+        "The Entropy Bottleneck: Prior-Reweighting SFT Starves Stage-2 RL of Starting Entropy",
+        y=1.12,
+        fontsize=12.2,
+        fontweight="bold",
+    )
+    fig.tight_layout()
+    _save_fig(fig, out_dir, "fig5_entropy_bottleneck")
+
+
+# ---------------------------------------------------------------------------
 # Macro Summary Markdown Verification Table
 # ---------------------------------------------------------------------------
 
@@ -787,14 +930,14 @@ def write_macro_summary(
     lines: list[str] = [
         "# 3-Model Macro Summary (Stage-1 & Stage-2 Dr. GRPO Step 200)",
         "",
-        "| Stage-2 Method (+GRPO) | MATH-500 | AMC23 (avg@16 / p@16) | Minerva | MMLU-Pro | Math-3 Avg | All-4 Avg | Unseen Numina (last 20: acc / p@16 / H) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Stage-2 Method (+GRPO) | MATH-500 | AMC23 (avg@16 / p@16) | Minerva | MMLU-Pro | Math-3 Avg | All-4 Avg | Start H_0 | Unseen Numina (last 20: acc / p@16 / H) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for mkey in [m for m in active_methods if m != "set_alt"]:
         if any(mkey not in s2_map[m] for m in MODELS):
             continue
         m500, amc, amc_p16, minv, mmlu = [], [], [], [], []
-        num_acc, num_p16, num_h = [], [], []
+        num_h0, num_acc, num_p16, num_h = [], [], [], []
         for m in MODELS:
             concrete = s2_map[m][mkey]
             e = s2[m][concrete]
@@ -806,13 +949,16 @@ def write_macro_summary(
 
             jpath = results_dir / "stage2_grpo" / m / f"{concrete}_metrics.jsonl"
             if jpath.is_file():
-                tail = _load_jsonl(jpath)[-20:]
+                rows = _load_jsonl(jpath)
+                num_h0.append(float(np.mean([r["entropy"] for r in rows[:10]])))
+                tail = rows[-20:]
                 num_acc.append(100.0 * float(np.mean([r["strict_acc"] for r in tail])))
                 num_p16.append(100.0 * float(np.mean([r["pass_at_g"] for r in tail])))
                 num_h.append(float(np.mean([r["entropy"] for r in tail])))
 
         math3 = float(np.mean([np.mean(m500), np.mean(amc), np.mean(minv)]))
         all4 = float(np.mean([np.mean(m500), np.mean(amc), np.mean(minv), np.mean(mmlu)]))
+        h0_str = f"{np.mean(num_h0):.2f}" if len(num_h0) == len(MODELS) else "—"
         num_str = (
             f"{np.mean(num_acc):.2f}% / {np.mean(num_p16):.2f}% / {np.mean(num_h):.2f}"
             if len(num_acc) == len(MODELS)
@@ -821,7 +967,7 @@ def write_macro_summary(
         lines.append(
             f"| {METHOD_STYLE[mkey]['label']} | {np.mean(m500):.2f}% | "
             f"{np.mean(amc):.2f}% / {np.mean(amc_p16):.2f}% | {np.mean(minv):.2f}% | "
-            f"{np.mean(mmlu):.2f}% | {math3:.2f}% | {all4:.2f}% | {num_str} |"
+            f"{np.mean(mmlu):.2f}% | {math3:.2f}% | {all4:.2f}% | {h0_str} | {num_str} |"
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -852,9 +998,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     plot_fig2_grpo_dynamics(results_dir, s2_map, active_methods, out_dir)
     plot_fig3_stage1_landscape(s1, out_dir)
     plot_fig4_deltas_and_passk(s2, s2_map, active_methods, out_dir)
+    plot_fig5_entropy_bottleneck(results_dir, s2, s2_map, active_methods, out_dir)
     md_path = write_macro_summary(results_dir, s1, s2, s2_map, active_methods, out_dir)
 
-    print(f"[plot_results] Generated 4 PNG+PDF figures and {md_path} in {out_dir}")
+    print(f"[plot_results] Generated 5 PNG+PDF figures and {md_path} in {out_dir}")
     print(md_path.read_text(encoding="utf-8"))
 
 
