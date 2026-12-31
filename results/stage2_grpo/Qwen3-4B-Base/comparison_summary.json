@@ -79,6 +79,9 @@
         "final_alt_mass_share": null,
         "final_kl_set": null,
         "final_q_entropy": null,
+        "asft_kl_weight": null,
+        "final_dft_loss": null,
+        "final_kl_div": null,
         "final_loss": 0.001065969467163086,
         "final_step": 200
       }
@@ -154,6 +157,9 @@
         "final_alt_mass_share": null,
         "final_kl_set": null,
         "final_q_entropy": null,
+        "asft_kl_weight": null,
+        "final_dft_loss": null,
+        "final_kl_div": null,
         "final_loss": 0.0003952980041503906,
         "final_step": 200
       }
@@ -229,9 +235,278 @@
         "final_alt_mass_share": null,
         "final_kl_set": null,
         "final_q_entropy": null,
+        "asft_kl_weight": null,
+        "final_dft_loss": null,
+        "final_kl_div": null,
         "final_loss": -0.0006771087646484375,
         "final_step": 200
       }
+    },
+    {
+      "arm": "prift_prob",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Qwen3-4B-Base/prift_prob/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.732,
+          "lenient_acc": 0.732,
+          "boxed_valid_rate": 0.974,
+          "mean_gen_tokens": 467.714,
+          "pass_at_k": 0.732
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.50625,
+          "lenient_acc": 0.50625,
+          "boxed_valid_rate": 0.94375,
+          "mean_gen_tokens": 623.1984375,
+          "pass_at_k": 0.825,
+          "lenient_pass_at_k": 0.825,
+          "pass_at_k_curve": {
+            "1": 0.50625,
+            "2": 0.6125,
+            "4": 0.7007554945054946,
+            "8": 0.7703049728049728,
+            "16": 0.825
+          },
+          "mean_unique_boxed": 4.375
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.3492647058823529,
+          "lenient_acc": 0.3492647058823529,
+          "boxed_valid_rate": 0.9742647058823529,
+          "mean_gen_tokens": 506.9117647058824,
+          "pass_at_k": 0.3492647058823529
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.54,
+          "lenient_acc": 0.546,
+          "boxed_valid_rate": 0.954,
+          "mean_gen_tokens": 487.412,
+          "pass_at_k": 0.54
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "asft_kl_weight": null,
+        "final_dft_loss": null,
+        "final_kl_div": null,
+        "final_loss": 0.0033605098724365234,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "prift_prob_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Qwen3-4B-Base/prift_prob/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.728,
+          "lenient_acc": 0.728,
+          "boxed_valid_rate": 0.97,
+          "mean_gen_tokens": 475.822,
+          "pass_at_k": 0.728
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.4859375,
+          "lenient_acc": 0.4875,
+          "boxed_valid_rate": 0.9375,
+          "mean_gen_tokens": 632.515625,
+          "pass_at_k": 0.875,
+          "lenient_pass_at_k": 0.875,
+          "pass_at_k_curve": {
+            "1": 0.4859375,
+            "2": 0.5860416666666668,
+            "4": 0.6830357142857143,
+            "8": 0.7791083916083916,
+            "16": 0.875
+          },
+          "mean_unique_boxed": 4.3
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.35294117647058826,
+          "lenient_acc": 0.35294117647058826,
+          "boxed_valid_rate": 0.9522058823529411,
+          "mean_gen_tokens": 525.0330882352941,
+          "pass_at_k": 0.35294117647058826
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.518,
+          "lenient_acc": 0.528,
+          "boxed_valid_rate": 0.944,
+          "mean_gen_tokens": 492.96,
+          "pass_at_k": 0.518
+        }
+      },
+      "train_diagnostics": null
+    },
+    {
+      "arm": "asft",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Qwen3-4B-Base/asft/final",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.724,
+          "lenient_acc": 0.724,
+          "boxed_valid_rate": 0.982,
+          "mean_gen_tokens": 430.928,
+          "pass_at_k": 0.724
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.4328125,
+          "lenient_acc": 0.4328125,
+          "boxed_valid_rate": 0.965625,
+          "mean_gen_tokens": 562.4546875,
+          "pass_at_k": 0.8,
+          "lenient_pass_at_k": 0.8,
+          "pass_at_k_curve": {
+            "1": 0.4328125,
+            "2": 0.5370833333333332,
+            "4": 0.6395054945054944,
+            "8": 0.7299708624708623,
+            "16": 0.8
+          },
+          "mean_unique_boxed": 4.9
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.2867647058823529,
+          "lenient_acc": 0.29044117647058826,
+          "boxed_valid_rate": 0.9852941176470589,
+          "mean_gen_tokens": 535.3492647058823,
+          "pass_at_k": 0.2867647058823529
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.51,
+          "lenient_acc": 0.516,
+          "boxed_valid_rate": 0.972,
+          "mean_gen_tokens": 464.28,
+          "pass_at_k": 0.51
+        }
+      },
+      "train_diagnostics": {
+        "mode": "grpo",
+        "set_source": null,
+        "tau_abs": null,
+        "tau_rel": null,
+        "tau_y": null,
+        "alpha_y": null,
+        "k_max": null,
+        "mean_set_size": null,
+        "singleton_frac": null,
+        "support_gated_frac": null,
+        "dominance_gated_frac": null,
+        "any_gated_frac": null,
+        "gold_dominated_open_frac": null,
+        "eos_forced_frac": null,
+        "final_alt_mass_share": null,
+        "final_kl_set": null,
+        "final_q_entropy": null,
+        "asft_kl_weight": null,
+        "final_dft_loss": null,
+        "final_kl_div": null,
+        "final_loss": 0.00397801399230957,
+        "final_step": 200
+      }
+    },
+    {
+      "arm": "asft_step_100",
+      "evaluated": true,
+      "few_shot": false,
+      "backend": "vllm",
+      "model_path": "outputs/grpo_runs/Qwen3-4B-Base/asft/step_100",
+      "benchmarks": {
+        "math500": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.706,
+          "lenient_acc": 0.708,
+          "boxed_valid_rate": 0.976,
+          "mean_gen_tokens": 429.31,
+          "pass_at_k": 0.706
+        },
+        "amc23": {
+          "n_items": 40,
+          "n_samples": 16,
+          "strict_acc": 0.4578125,
+          "lenient_acc": 0.4609375,
+          "boxed_valid_rate": 0.946875,
+          "mean_gen_tokens": 579.234375,
+          "pass_at_k": 0.8,
+          "lenient_pass_at_k": 0.8,
+          "pass_at_k_curve": {
+            "1": 0.4578125,
+            "2": 0.5735416666666666,
+            "4": 0.6833104395604395,
+            "8": 0.7675407925407927,
+            "16": 0.8
+          },
+          "mean_unique_boxed": 4.2
+        },
+        "minervamath": {
+          "n_items": 272,
+          "n_samples": 1,
+          "strict_acc": 0.29044117647058826,
+          "lenient_acc": 0.29044117647058826,
+          "boxed_valid_rate": 0.9742647058823529,
+          "mean_gen_tokens": 550.7242647058823,
+          "pass_at_k": 0.29044117647058826
+        },
+        "mmlu_pro": {
+          "n_items": 500,
+          "n_samples": 1,
+          "strict_acc": 0.516,
+          "lenient_acc": 0.52,
+          "boxed_valid_rate": 0.946,
+          "mean_gen_tokens": 469.822,
+          "pass_at_k": 0.516
+        }
+      },
+      "train_diagnostics": null
     },
     {
       "arm": "set_kd_fs_blind",
@@ -304,6 +579,9 @@
         "final_alt_mass_share": null,
         "final_kl_set": null,
         "final_q_entropy": null,
+        "asft_kl_weight": null,
+        "final_dft_loss": null,
+        "final_kl_div": null,
         "final_loss": -0.007489204406738281,
         "final_step": 200
       }
@@ -434,6 +712,9 @@
         "final_alt_mass_share": null,
         "final_kl_set": null,
         "final_q_entropy": null,
+        "asft_kl_weight": null,
+        "final_dft_loss": null,
+        "final_kl_div": null,
         "final_loss": 0.002683401107788086,
         "final_step": 200
       }
