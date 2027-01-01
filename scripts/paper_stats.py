@@ -328,8 +328,10 @@ def compute_suffix_delta_stats(
             bw8_payload = torch.load(bw8_path, map_location="cpu", weights_only=False)
             recs = bw8_payload["records"]
             bw8_meta = dict(bw8_payload.get("metadata") or {})
-            eos_id = bw8_meta.get("eos_token_id")
-            forced = [int(eos_id)] if eos_id is not None and int(eos_id) >= 0 else None
+            forced = bw8_meta.get("force_singleton_ids")
+            if forced is None:
+                eos_id = bw8_meta.get("eos_token_id")
+                forced = [int(eos_id)] if eos_id is not None and int(eos_id) >= 0 else None
 
             ty_compare: dict[str, dict[str, float]] = {}
             for ty in (0.0, 0.05):
@@ -345,24 +347,23 @@ def compute_suffix_delta_stats(
                     alt_scores = torch.cat([r["fs_blind"]["alt_scores"] for r in chunk], dim=0)
                     max_score = torch.cat([r["fs_blind"]["max_score"] for r in chunk], dim=0)
                     q0_cat = torch.cat([r["q0_probs"].float() for r in chunk], dim=0)
-                    _, stats = materialize_token_sets_with_stats(
-                        y_star=t_cat,
+                    _, _, stats = materialize_token_sets_with_stats(
+                        target_ids=t_cat,
                         alt_ids=alt_ids,
                         alt_scores=alt_scores,
                         max_score=max_score,
                         tau_abs=0.05,
                         tau_rel=0.25,
                         k_max=8,
-                        q0_probs=q0_cat,
+                        y_scores=q0_cat,
                         tau_y=ty,
                         alpha_y=0.0,
                         force_singleton_ids=forced,
                     )
-                    n_c = int(stats["n_tokens"])
-                    tot_tok += n_c
-                    tot_sz += int(round(stats["mean_set_size"] * n_c))
-                    tot_sing += int(round(stats["singleton_frac"] * n_c))
-                    tot_sup += int(round(stats["support_gated_frac"] * n_c))
+                    tot_tok += int(stats["total_tokens"])
+                    tot_sz += int(stats["total_size"])
+                    tot_sing += int(stats["total_singletons"])
+                    tot_sup += int(stats["support_gated_count"])
                 ty_compare[f"tau_y_{ty:g}"] = {
                     "n_tokens": tot_tok,
                     "mean_set_size": float(tot_sz) / max(tot_tok, 1),
@@ -841,6 +842,28 @@ def render_markdown(payload: Mapping[str, Any]) -> str:
             lines.append(
                 f"| `{k}` | {a['value']:+.2f} [{a['ci_lo']:+.2f}, {a['ci_hi']:+.2f}] (p={a['p_boot']:.4f}) | "
                 f"{p['value']:+.2f} [{p['ci_lo']:+.2f}, {p['ci_hi']:+.2f}] (p={p['p_boot']:.4f}) |"
+            )
+        lines.append("")
+
+    # 4. Stage-1 Macro CIs
+    s1 = payload.get("stage1_bootstrap") or {}
+    s1_macro = s1.get("macro_3model") or {}
+    if s1_macro:
+        lines.extend(
+            [
+                "## 4. Stage-1 SFT — 3-Model Macro Means & 95% Bootstrap CIs",
+                "",
+                "| Stage-1 Method | MATH-500 (95% CI) | AMC23 avg@16 (95% CI) | Math-3 Avg (95% CI) | All-4 Avg (95% CI) |",
+                "| --- | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for m in STAGE1_METHODS:
+            if m not in s1_macro:
+                continue
+            r = s1_macro[m]
+            fmt = lambda d: f"{d['value']:.2f}% [{d['ci_lo']:.2f}, {d['ci_hi']:.2f}]"
+            lines.append(
+                f"| `{m}` | {fmt(r['math500'])} | {fmt(r['amc23'])} | {fmt(r['math3_avg'])} | {fmt(r['all4_avg'])} |"
             )
         lines.append("")
 

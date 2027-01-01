@@ -81,12 +81,37 @@ def test_suffix_and_stage_bootstrap_end_to_end(tmp_path: Path) -> None:
         {"metadata": {"num_examples": 10}, "delta_logp": deltas},
         suf_dir / "raw_suffix_deltas_Qwen3-4B-Base_n10_w8.pt",
     )
+    # Also exercise the bayes_w8 tau_y=0.0 vs tau_y=0.05 comparison branch
+    bw8_records = [
+        {
+            "target_ids": torch.tensor([10, 20, 30, 99], dtype=torch.int32),
+            "q0_probs": torch.tensor([0.02, 0.50, 0.80, 0.90], dtype=torch.float16),
+            "fs_blind": {
+                "alt_ids": torch.tensor(
+                    [[11, 12], [21, 22], [31, 32], [98, -1]], dtype=torch.int32
+                ),
+                "alt_scores": torch.tensor(
+                    [[0.40, 0.01], [0.30, 0.01], [0.01, 0.01], [0.20, 0.0]], dtype=torch.float16
+                ),
+                "max_score": torch.tensor([0.40, 0.50, 0.80, 0.90], dtype=torch.float16),
+            },
+        }
+    ]
+    torch.save(
+        {"metadata": {"eos_token_id": 99}, "records": bw8_records},
+        suf_dir / "sets_Qwen3-4B-Base_n10_bayes_w8.pt",
+    )
     suf_stats = compute_suffix_delta_stats(suf_dir)
     q = suf_stats["Qwen3-4B-Base"]
     assert q["num_branches"] == 4
     assert q["frac_drop_gt_100x"] == pytest.approx(0.5)
     assert q["frac_drop_gt_4x"] == pytest.approx(0.75)
     assert q["frac_near_neutral_ge_neg05"] == pytest.approx(0.25)
+    tc = q["bayes_w8_tau_y_compare"]
+    assert tc["tau_y_0"]["n_tokens"] == 4
+    assert tc["tau_y_0"]["mean_set_size"] == pytest.approx(1.5)  # pos 0 and 1 open, pos 2 singleton, pos 3 forced EOS
+    assert tc["tau_y_0.05"]["support_gated_frac"] == pytest.approx(0.25)  # pos 0 gated (q0=0.02 < 0.05)
+    assert tc["tau_y_0.05"]["mean_set_size"] == pytest.approx(1.25)
 
     # Synthetic Stage-2 eval predictions for 3 models x 2 arms (sft vs set_kd_suf)
     s2_root = tmp_path / "grpo_runs"
